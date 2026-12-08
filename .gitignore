@@ -1,0 +1,45 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.pytest_cache/*
+.tox/
+.coverage
+coverage.xml
+*.cover
+*.py,cover
+
+# Virtual environments
+venv/
+env/
+.venv/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# HuggingFace model cache (large downloads)
+.huggingface/
+*.bin
+*.safetensors
+
+# Local data / outputs not committed
+public-inputs.json
+results/*.json
+!results/.gitkeep
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.temp
