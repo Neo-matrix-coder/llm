@@ -1,7 +1,8 @@
 """Mock CPU tests for Phase 1 edge cases."""
 
 import sys
-sys.path.insert(0, "engine")
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from unittest.mock import MagicMock
 import torch

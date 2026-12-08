@@ -84,6 +84,194 @@ class KVCacheManager:
             return tuple(k[:, indices] if k is not None else None for k in kv)
         return kv
 
+    def pack_batch(self, caches: List[Any]) -> Tuple[Any, List[int], int]:
+        """
+        Pack individual per-request KV caches into a batched DynamicCache.
+        
+        Args:
+            caches: List of per-request KV caches (batch size 1 each, varying seq_len)
+            
+        Returns:
+            Tuple of (batched_cache, seq_lens, max_len)
+            - batched_cache: DynamicCache with batch size B, left-padded to max_len
+            - seq_lens: Original sequence lengths for each request
+            - max_len: Maximum sequence length in the batch
+        """
+        if not caches:
+            return None, [], 0
+
+        seq_lens = [self.get_seq_length(c) for c in caches]
+        max_len = max(seq_lens) if seq_lens else 0
+        batch_size = len(caches)
+
+        # Check if we're using DynamicCache (has layers attribute)
+        first_cache = caches[0]
+        if first_cache is None:
+            return None, seq_lens, 0
+
+        # Handle DynamicCache (transformers 5.15.1)
+        if hasattr(first_cache, 'layers'):
+            return self._pack_dynamic_cache(caches, seq_lens, max_len, batch_size)
+        else:
+            # Mock KV fallback
+            return self._pack_mock_cache(caches, seq_lens, max_len, batch_size)
+
+    def _pack_dynamic_cache(self, caches: List[Any], seq_lens: List[int], 
+                            max_len: int, batch_size: int) -> Tuple[Any, List[int], int]:
+        """Pack DynamicCache objects with left-padding."""
+        from transformers import DynamicCache
+
+        # Create new empty DynamicCache for the batch
+        batched_cache = DynamicCache()
+        
+        # Get number of layers from first cache
+        num_layers = len(caches[0].layers)
+        
+        # Initialize layers in batched_cache
+        for _ in range(num_layers):
+            batched_cache.layers.append(type(caches[0].layers[0])())
+
+        for layer_idx in range(num_layers):
+            # Get keys and values for this layer from all caches
+            layer_keys = []
+            layer_values = []
+            
+            for cache in caches:
+                layer = cache.layers[layer_idx]
+                keys = layer.keys  # shape: (1, num_kv_heads, seq_len, head_dim)
+                values = layer.values  # shape: (1, num_kv_heads, seq_len, head_dim)
+                
+                # Left-pad to max_len along dim=2 (seq_len)
+                seq_len = keys.shape[2]
+                if seq_len < max_len:
+                    pad_len = max_len - seq_len
+                    pad_shape = (1, keys.shape[1], pad_len, keys.shape[3])
+                    keys = torch.cat([
+                        torch.zeros(pad_shape, dtype=keys.dtype, device=keys.device),
+                        keys
+                    ], dim=2)
+                    values = torch.cat([
+                        torch.zeros(pad_shape, dtype=values.dtype, device=values.device),
+                        values
+                    ], dim=2)
+                
+                layer_keys.append(keys)
+                layer_values.append(values)
+            
+            # Concatenate along batch dimension (dim=0)
+            batched_keys = torch.cat(layer_keys, dim=0)  # (B, num_kv_heads, max_len, head_dim)
+            batched_values = torch.cat(layer_values, dim=0)
+            
+            # Assign to batched cache layer
+            batched_cache.layers[layer_idx].keys = batched_keys
+            batched_cache.layers[layer_idx].values = batched_values
+
+        return batched_cache, seq_lens, max_len
+
+    def _pack_mock_cache(self, caches: List[Any], seq_lens: List[int], 
+                         max_len: int, batch_size: int) -> Tuple[Any, List[int], int]:
+        """Pack mock KV tuples with left-padding."""
+        # Mock KV format: tuple of (keys, values) with shape (1, 2, seq_len, head_dim)
+        all_keys = []
+        all_values = []
+        
+        for cache in caches:
+            if cache is None:
+                # Create empty mock
+                keys = torch.zeros(1, 2, max_len, 128, device=self.device)
+                values = torch.zeros(1, 2, max_len, 128, device=self.device)
+            else:
+                keys, values = cache
+                seq_len = keys.shape[2]
+                if seq_len < max_len:
+                    pad_len = max_len - seq_len
+                    pad_shape = (1, 2, pad_len, 128)
+                    keys = torch.cat([
+                        torch.zeros(pad_shape, dtype=keys.dtype, device=keys.device),
+                        keys
+                    ], dim=2)
+                    values = torch.cat([
+                        torch.zeros(pad_shape, dtype=values.dtype, device=values.device),
+                        values
+                    ], dim=2)
+            all_keys.append(keys)
+            all_values.append(values)
+        
+        batched_keys = torch.cat(all_keys, dim=0)  # (B, 2, max_len, 128)
+        batched_values = torch.cat(all_values, dim=0)
+        
+        return (batched_keys, batched_values), seq_lens, max_len
+
+    def unpack_batch(self, batched_cache: Any, old_seq_lens: List[int], max_len: int) -> List[Any]:
+        """
+        Unpack batched KV cache back into individual per-request caches.
+        
+        Args:
+            batched_cache: Batched DynamicCache or mock tuple
+            old_seq_lens: Original sequence lengths before the forward pass
+            max_len: The max_len used during packing
+            
+        Returns:
+            List of individual KV caches (batch size 1, seq_len = old_seq_len + 1)
+        """
+        if batched_cache is None:
+            return [None] * len(old_seq_lens)
+
+        # Handle DynamicCache
+        if hasattr(batched_cache, 'layers'):
+            return self._unpack_dynamic_cache(batched_cache, old_seq_lens, max_len)
+        else:
+            return self._unpack_mock_cache(batched_cache, old_seq_lens, max_len)
+
+    def _unpack_dynamic_cache(self, batched_cache: Any, old_seq_lens: List[int], 
+                              max_len: int) -> List[Any]:
+        """Unpack DynamicCache by slicing rightmost valid positions (removing left padding)."""
+        from transformers import DynamicCache
+
+        batch_size = len(old_seq_lens)
+        num_layers = len(batched_cache.layers)
+        
+        # Create individual caches
+        individual_caches = [DynamicCache() for _ in range(batch_size)]
+        for cache in individual_caches:
+            for _ in range(num_layers):
+                cache.layers.append(type(batched_cache.layers[0])())
+
+        for layer_idx in range(num_layers):
+            batched_keys = batched_cache.layers[layer_idx].keys  # (B, num_kv_heads, max_len, head_dim)
+            batched_values = batched_cache.layers[layer_idx].values
+            
+            for i in range(batch_size):
+                # Rightmost (old_seq_len + 1) positions after forward pass
+                new_seq_len = old_seq_lens[i] + 1
+                start = max_len - new_seq_len
+                
+                keys = batched_keys[i:i+1, :, start:, :]  # (1, num_kv_heads, new_seq_len, head_dim)
+                values = batched_values[i:i+1, :, start:, :]
+                
+                individual_caches[i].layers[layer_idx].keys = keys
+                individual_caches[i].layers[layer_idx].values = values
+
+        return individual_caches
+
+    def _unpack_mock_cache(self, batched_cache: Any, old_seq_lens: List[int], 
+                           max_len: int) -> List[Any]:
+        """Unpack mock KV tuple by slicing rightmost valid positions."""
+        batched_keys, batched_values = batched_cache
+        batch_size = len(old_seq_lens)
+        
+        individual_caches = []
+        for i in range(batch_size):
+            new_seq_len = old_seq_lens[i] + 1
+            start = max_len - new_seq_len
+            
+            keys = batched_keys[i:i+1, :, start:, :]  # (1, 2, new_seq_len, 128)
+            values = batched_values[i:i+1, :, start:, :]
+            
+            individual_caches.append((keys, values))
+        
+        return individual_caches
+
 
 def create_initial_kv(model_output) -> Any:
     """Extract initial KV cache from model forward output."""

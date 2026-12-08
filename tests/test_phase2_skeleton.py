@@ -1,7 +1,8 @@
 """Phase 2 engine skeleton tests: parity, driver fixes, KV management."""
 
 import sys
-sys.path.insert(0, "engine")
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 import torch
 from unittest.mock import MagicMock
@@ -26,7 +27,8 @@ class MockModel:
     def to(self, device):
         return self
 
-    def __call__(self, input_ids, past_key_values=None, use_cache=True):
+    def __call__(self, input_ids, past_key_values=None, use_cache=True,
+                 attention_mask=None, position_ids=None):
         self.call_count += 1
         seq_idx = min(self.call_count - 1, len(self.token_sequence) - 1)
         next_token = self.token_sequence[seq_idx]
@@ -43,7 +45,24 @@ class MockModel:
             pass
         outputs = Outputs()
         outputs.logits = logits
-        outputs.past_key_values = ("mock_kv", "mock_kv")
+        
+        # Create mock KV cache with proper tensor shapes for seq_len tracking
+        if past_key_values is None:
+            # Prefill: create KV with seq_len = input_ids.shape[1]
+            keys = torch.zeros(batch_size, 2, seq_len, 128)
+            values = torch.zeros(batch_size, 2, seq_len, 128)
+        else:
+            # Decode: extend KV by 1
+            if isinstance(past_key_values, tuple):
+                keys, values = past_key_values
+                new_keys = torch.cat([keys, torch.zeros(keys.shape[0], 2, 1, 128, device=keys.device)], dim=2)
+                new_values = torch.cat([values, torch.zeros(values.shape[0], 2, 1, 128, device=values.device)], dim=2)
+            else:
+                new_keys = torch.zeros(batch_size, 2, 1, 128)
+                new_values = torch.zeros(batch_size, 2, 1, 128)
+            keys, values = new_keys, new_values
+        
+        outputs.past_key_values = (keys, values)
         return outputs
 
 
@@ -182,10 +201,15 @@ def test_make_engine_variants():
     assert isinstance(abl_engine, ModularEngine)
     assert isinstance(base_engine, ModularEngine)
 
-    # All should have same config in Phase 2 (all flags False)
-    assert opt_engine.config.batched_decode == False
+    # Phase 3: optimized has batched_decode=True, adaptive_prefill=True
+    assert opt_engine.config.batched_decode == True
+    assert opt_engine.config.adaptive_prefill == True
+    # Ablation disables batched_decode but keeps adaptive_prefill
     assert abl_engine.config.batched_decode == False
+    assert abl_engine.config.adaptive_prefill == True
+    # Baseline has all flags False
     assert base_engine.config.batched_decode == False
+    assert base_engine.config.adaptive_prefill == False
 
 
 def test_modular_engine_parity_baseline_mock_burst():
@@ -232,15 +256,15 @@ def test_modular_engine_parity_baseline_mock_burst():
 
 
 def test_modular_engine_parity_baseline_mock_pressure():
-    """Test ModularEngine matches BaselineEngine on mock pressure workload."""
+    """Test ModularEngine matches BaselineEngine on mock pressure workload (with all flags off)."""
     ctx = make_mock_context(MockModel([1, 2, 3, 4, 5] * 50))
-
+    
     # Baseline
     base_engine = BaselineEngine(ctx)
     base_emitted = []
     def base_emit(req_id, token):
         base_emitted.append((req_id, token))
-
+    
     steady_requests = [
         Request(request_id=f"s{i}", arrival_ms=0, prompt_ids=[1]*128, output_tokens=5, steady=True, fixture_index=i)
         for i in range(4)
@@ -249,14 +273,14 @@ def test_modular_engine_parity_baseline_mock_pressure():
         Request(request_id=f"p{i}", arrival_ms=0, prompt_ids=[2]*768, output_tokens=3, steady=False, fixture_index=4+i)
         for i in range(2)
     ]
-
+    
     # Run baseline through driver
     trial = run_replay(ctx, steady_requests + delayed_requests, True, lambda c: BaselineEngine(c))
-
-    # ModularEngine
+    
+    # ModularEngine with all flags off (baseline config)
     ctx2 = make_mock_context(MockModel([1, 2, 3, 4, 5] * 50))
-    trial2 = run_replay(ctx2, steady_requests + delayed_requests, True, lambda c: ModularEngine(c, EngineConfig.optimized()))
-
+    trial2 = run_replay(ctx2, steady_requests + delayed_requests, True, lambda c: ModularEngine(c, EngineConfig.baseline()))
+    
     # Compare token sequences per request
     for req_id in trial.request_data:
         base_tokens = trial.request_data[req_id]["token_ids"]
