@@ -6,10 +6,13 @@ import time
 import json
 import torch
 from dataclasses import dataclass, field
-from typing import Callable, Literal
+from typing import Callable, Literal, Protocol
 
 from submission import Request, Context
-from engine.baseline import BaselineEngine
+
+
+class Engine(Protocol):
+    def step(self, arrivals: list[Request], emit: Callable[[str, int], None]) -> None: ...
 
 
 @dataclass
@@ -50,7 +53,7 @@ def make_warmup_requests() -> list[Request]:
 
 def run_warmup(context: Context) -> None:
     warmup_requests = make_warmup_requests()
-    engine = BaselineEngine(context)
+    engine = _create_baseline_engine(context)
 
     def dummy_emit(req_id: str, token: int) -> None:
         pass
@@ -61,40 +64,59 @@ def run_warmup(context: Context) -> None:
         engine.step([], dummy_emit)
 
 
+def _create_baseline_engine(context: Context):
+    from engine.baseline import BaselineEngine
+    return BaselineEngine(context)
+
+
 def run_replay(
     context: Context,
     workload_requests: list[Request],
     is_pressure: bool,
-    engine_factory: Callable[[Context], BaselineEngine],
+    engine_factory: Callable[[Context], Engine],
 ) -> TrialResult:
     if hasattr(torch.cuda, "is_available") and torch.cuda.is_available():
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
 
     engine = engine_factory(context)
-    pending = sorted(workload_requests, key=lambda r: (r["arrival_ms"], r["request_id"]))
-    active_requests = {r["request_id"]: r for r in workload_requests}
 
-    steady_stream_ids = {r["request_id"] for r in workload_requests if r.get("steady", False)}
+    # Separate steady and delayed requests upfront (anti-cheat: engine never sees 'steady')
+    steady_requests = [r for r in workload_requests if r.get("steady", False)]
+    delayed_requests = [r for r in workload_requests if not r.get("steady", False)]
+
+    # Sort each group by (arrival_ms, fixture_index)
+    steady_requests.sort(key=lambda r: (r["arrival_ms"], r.get("fixture_index", 0)))
+    delayed_requests.sort(key=lambda r: (r["arrival_ms"], r.get("fixture_index", 0)))
+
+    steady_stream_ids = {r["request_id"] for r in steady_requests}
     steady_committed_counts = {sid: 0 for sid in steady_stream_ids}
     pressure_triggered = False
     trigger_time_ms = 0.0
 
     request_data = {}
+    total_budgets = {}
     for r in workload_requests:
+        scheduled = r["arrival_ms"]
         request_data[r["request_id"]] = {
             "token_ids": [],
-            "scheduled_arrival_ms": r["arrival_ms"],
+            "scheduled_arrival_ms": scheduled,
             "commit_ms": [],
         }
+        total_budgets[r["request_id"]] = r["output_tokens"]
+
+    emitted_counts = {rid: 0 for rid in total_budgets}
 
     start_time = time.perf_counter()
-    next_release_idx = 0
+    steady_idx = 0
+    delayed_idx = 0
 
     def emit(req_id: str, token: int) -> None:
+        nonlocal pressure_triggered, trigger_time_ms
         now = (time.perf_counter() - start_time) * 1000
         request_data[req_id]["token_ids"].append(token)
         request_data[req_id]["commit_ms"].append(now)
+        emitted_counts[req_id] = emitted_counts.get(req_id, 0) + 1
 
         if req_id in steady_stream_ids:
             steady_committed_counts[req_id] += 1
@@ -102,32 +124,31 @@ def run_replay(
                 pressure_triggered = True
                 trigger_time_ms = now
 
-    while next_release_idx < len(pending) or any(
-        any(s.phase != "done" for s in engine.active) for _ in [0]
-    ):
+    while True:
         current_time = (time.perf_counter() - start_time) * 1000
 
+        due = []
+
+        # Release steady requests before trigger
         if not pressure_triggered:
-            due = []
-            while next_release_idx < len(pending):
-                req = pending[next_release_idx]
+            while steady_idx < len(steady_requests):
+                req = steady_requests[steady_idx]
                 if req["arrival_ms"] <= current_time + 1e-6:
-                    due.append(req)
-                    next_release_idx += 1
+                    # Strip 'steady' before passing to engine (anti-cheat E3)
+                    due.append({k: v for k, v in req.items() if k != "steady"})
+                    steady_idx += 1
                 else:
                     break
         else:
-            due = []
-            while next_release_idx < len(pending):
-                req = pending[next_release_idx]
-                if req.get("steady", False):
-                    next_release_idx += 1
-                    continue
+            # After trigger: release delayed requests at trigger_time_ms + offset
+            while delayed_idx < len(delayed_requests):
+                req = delayed_requests[delayed_idx]
                 absolute_arrival = trigger_time_ms + req["arrival_ms"]
                 if absolute_arrival <= current_time + 1e-6:
-                    req = {**req, "arrival_ms": absolute_arrival}
-                    due.append(req)
-                    next_release_idx += 1
+                    due.append({k: v for k, v in req.items() if k != "steady"})
+                    # Record the absolute scheduled time
+                    request_data[req["request_id"]]["scheduled_arrival_ms"] = absolute_arrival
+                    delayed_idx += 1
                 else:
                     break
 
@@ -136,20 +157,31 @@ def run_replay(
         else:
             engine.step([], emit)
 
-        active_has_work = any(s.phase != "done" for s in engine.active)
-        queued_has_work = len(engine.queued) > 0
-        pending_has_work = next_release_idx < len(pending)
+        # Check completion using emitted token budgets (works with any Engine protocol)
+        all_done = all(emitted_counts[rid] >= total_budgets[rid] for rid in total_budgets)
 
-        if not active_has_work and not queued_has_work and not pending_has_work:
+        # Also check if there's any pending work
+        steady_pending = steady_idx < len(steady_requests)
+        delayed_pending = delayed_idx < len(delayed_requests)
+
+        # Engine may have internal queue/active - check if it has work
+        engine_has_work = hasattr(engine, 'active') and any(s.phase != "done" for s in engine.active)
+        engine_queued = hasattr(engine, 'queued') and len(engine.queued) > 0
+
+        if all_done and not steady_pending and not delayed_pending and not engine_has_work and not engine_queued:
             break
 
-        if not active_has_work and not queued_has_work and pending_has_work:
-            next_arrival = pending[next_release_idx]["arrival_ms"]
-            if pressure_triggered and not pending[next_release_idx].get("steady", False):
-                next_arrival = trigger_time_ms + pending[next_release_idx]["arrival_ms"]
-            sleep_time = max(0, (next_arrival - current_time) / 1000)
-            if sleep_time > 0:
-                time.sleep(min(sleep_time, 0.01))
+        if not due and not engine_has_work and not engine_queued:
+            next_arrival = float('inf')
+            if not pressure_triggered and steady_idx < len(steady_requests):
+                next_arrival = steady_requests[steady_idx]["arrival_ms"]
+            elif pressure_triggered and delayed_idx < len(delayed_requests):
+                next_arrival = trigger_time_ms + delayed_requests[delayed_idx]["arrival_ms"]
+
+            if next_arrival != float('inf'):
+                sleep_time = max(0, (next_arrival - current_time) / 1000)
+                if sleep_time > 0:
+                    time.sleep(min(sleep_time, 0.01))
 
     if hasattr(torch.cuda, "is_available") and torch.cuda.is_available():
         torch.cuda.synchronize()
@@ -164,7 +196,7 @@ def run_practice(
     context: Context,
     burst_requests: list[Request],
     pressure_requests: list[Request],
-    engine_factory: Callable[[Context], BaselineEngine],
+    engine_factory: Callable[[Context], Engine],
     num_trials: int = 3,
 ) -> PracticeResults:
     run_warmup(context)
@@ -182,7 +214,7 @@ def run_practice(
 
         for trial in range(num_trials):
             if variant_name == "baseline":
-                trial_result = run_replay(context, burst_requests, False, BaselineEngine)
+                trial_result = run_replay(context, burst_requests, False, _create_baseline_engine)
             else:
                 trial_result = run_replay(context, burst_requests, False, engine_factory)
             variant_results.append(trial_result)
@@ -194,7 +226,7 @@ def run_practice(
 
         for trial in range(num_trials):
             if variant_name == "baseline":
-                trial_result = run_replay(context, pressure_requests, True, BaselineEngine)
+                trial_result = run_replay(context, pressure_requests, True, _create_baseline_engine)
             else:
                 trial_result = run_replay(context, pressure_requests, True, engine_factory)
             variant_results.append(trial_result)

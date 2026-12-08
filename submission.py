@@ -32,8 +32,7 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
     - "optimized": Full optimized engine (Phase 3+ features)
     - "ablation": Optimized engine with the single highest-impact mechanism disabled
 
-    Current implementation: returns BaselineEngine for both variants as a placeholder.
-    Phase 2+ will implement the full modular engine with config flags.
+    Phase 2: Both variants use ModularEngine with all flags False for exact baseline parity.
     """
-    from engine.baseline import BaselineEngine
-    return BaselineEngine(context)
+    from engine.engine import make_engine as _make_engine
+    return _make_engine(context, variant)
