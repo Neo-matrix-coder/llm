@@ -11,6 +11,7 @@ from submission import Request, Context
 from engine.state import RequestState, RequestPhase
 from engine.kv import KVCacheManager, create_initial_kv
 from engine.config import EngineConfig
+from engine.static_graph import SlotStaticGraphEngine, make_static_engine
 
 
 @dataclass
@@ -21,6 +22,8 @@ class EngineCounters:
     max_decode_batch: int = 0
     prefix_cache_hits: int = 0
     margin_fallbacks: int = 0
+    spec_tokens: int = 0
+    spec_accepted: int = 0
 
 
 class ModularEngine:
@@ -286,12 +289,19 @@ class ModularEngine:
                 state.set_decoding()
 
 
-def make_engine(context: Context, variant: str) -> ModularEngine:
+def make_engine(context: Context, variant: str):
     """Factory function for submission.py"""
     if variant == "optimized":
         config = EngineConfig.optimized()
+        # Use static graph engine if CUDA and static graph enabled
+        if config.use_static_cuda_graph:
+            from engine.static_graph import make_static_engine
+            return make_static_engine(context, config)
     elif variant == "ablation":
         config = EngineConfig.ablation()
+        if config.use_static_cuda_graph:
+            from engine.static_graph import make_static_engine
+            return make_static_engine(context, config)
     else:
         config = EngineConfig.baseline()
     return ModularEngine(context, config)

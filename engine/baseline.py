@@ -98,7 +98,7 @@ class BaselineEngine:
 
         input_ids = torch.tensor([chunk_ids], device=self.device, dtype=torch.long)
         with torch.no_grad():
-            outputs = self.target(input_ids, past_key_values=None, use_cache=True)
+            outputs = self.target(input_ids, past_key_values=state.kv_cache, use_cache=True)
             logits = outputs.logits[0, -1]
             state.kv_cache = outputs.past_key_values
 

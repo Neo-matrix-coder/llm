@@ -197,17 +197,21 @@ def test_make_engine_variants():
     abl_engine = make_engine(ctx, "ablation")
     base_engine = make_engine(ctx, "baseline")
 
-    assert isinstance(opt_engine, ModularEngine)
-    assert isinstance(abl_engine, ModularEngine)
+    # Phase 4+: optimized/ablation return SlotStaticGraphEngine when CUDA+static graph enabled
+    # On CPU, they fall back to ModularEngine
+    from engine.static_graph import SlotStaticGraphEngine
+    from engine.engine import ModularEngine
+    
     assert isinstance(base_engine, ModularEngine)
+    # On CPU without CUDA, optimized/ablation fall back to ModularEngine
+    assert isinstance(opt_engine, (ModularEngine, SlotStaticGraphEngine))
+    assert isinstance(abl_engine, (ModularEngine, SlotStaticGraphEngine))
 
-    # Phase 3: optimized has batched_decode=True, adaptive_prefill=True
+    # Check configs
     assert opt_engine.config.batched_decode == True
+    assert abl_engine.config.batched_decode == True  # but uses static graph instead
     assert opt_engine.config.adaptive_prefill == True
-    # Ablation disables batched_decode but keeps adaptive_prefill
-    assert abl_engine.config.batched_decode == False
     assert abl_engine.config.adaptive_prefill == True
-    # Baseline has all flags False
     assert base_engine.config.batched_decode == False
     assert base_engine.config.adaptive_prefill == False
 

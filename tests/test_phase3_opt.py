@@ -260,7 +260,7 @@ def test_adaptive_prefill_chunk_sizes():
     ctx = make_mock_context(MockModel([1, 2, 3, 4, 5] * 20))
     ctx.max_active = 8
     
-    # Test with adaptive_prefill=True
+    # Test with adaptive_prefill=True (uses new config values: idle=512, busy=256)
     engine = ModularEngine(ctx, EngineConfig.optimized())
     
     # Add a long request (will be prefilled)
@@ -274,34 +274,41 @@ def test_adaptive_prefill_chunk_sizes():
     
     engine.step(arrivals, emit)
     
-    # First chunk: no decoding requests active -> idle chunk (256)
-    assert engine.active[0].prefill_cursor == 256
+    # First chunk: no decoding requests active -> idle chunk (512, but prompt is 300)
+    # So it completes in one chunk
+    assert engine.active[0].prefill_cursor == 300
+    assert engine.active[0].phase == "decoding"
     
-    # Process until decoding starts
-    while engine.active[0].phase == "prefilling":
-        engine.step([], emit)
-    
-    # Now r1 is decoding. Add another long request.
+    # Now add another request while first is decoding
     arrivals2 = [
-        Request(request_id="r2", arrival_ms=0, prompt_ids=list(range(300, 600)), output_tokens=2),
+        Request(request_id="r2", arrival_ms=0, prompt_ids=list(range(600)), output_tokens=2),
     ]
     engine.step(arrivals2, emit)
     
-    # r2 should be prefilling with busy chunk (64) since r1 is decoding
+    # r2 should be prefilling with busy chunk (256) since r1 is decoding
     # But we need to check after the first step for r2
     # Actually, let's verify the config is used correctly
-    assert engine.config.prefill_chunk_idle == 256
-    assert engine.config.prefill_chunk_busy == 64
+    assert engine.config.prefill_chunk_idle == 512
+    assert engine.config.prefill_chunk_busy == 256
 
 
 def test_ablation_batched_decode_disabled():
-    """Test ablation variant has batched_decode=False but adaptive_prefill=True."""
+    """Test ablation variant has use_gqa_folded_sdpa=False but other flags match optimized."""
     ctx = make_mock_context(MockModel([10, 20, 30] * 10))
     
     abl_engine = make_engine(ctx, "ablation")
-    assert abl_engine.config.batched_decode == False
-    assert abl_engine.config.adaptive_prefill == True
-    assert abl_engine.config.logit_margin_eps == 0.1
+    opt_engine = make_engine(ctx, "optimized")
+    
+    # Ablation is optimized with use_gqa_folded_sdpa=False
+    assert abl_engine.config.use_gqa_folded_sdpa == False
+    assert opt_engine.config.use_gqa_folded_sdpa == True
+    
+    # Other flags should match
+    assert abl_engine.config.use_static_cuda_graph == opt_engine.config.use_static_cuda_graph
+    assert abl_engine.config.use_ngram_spec_decode == opt_engine.config.use_ngram_spec_decode
+    assert abl_engine.config.ngram_k == opt_engine.config.ngram_k
+    assert abl_engine.config.use_srpf == opt_engine.config.use_srpf
+    assert abl_engine.config.skip_prefill_lm_head == opt_engine.config.skip_prefill_lm_head
 
 
 def test_batched_decode_counters():

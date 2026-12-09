@@ -82,8 +82,12 @@ def run_replay(
     engine = engine_factory(context)
 
     # Separate steady and delayed requests upfront (anti-cheat: engine never sees 'steady')
-    steady_requests = [r for r in workload_requests if r.get("steady", False)]
-    delayed_requests = [r for r in workload_requests if not r.get("steady", False)]
+    if is_pressure:
+        steady_requests = [r for r in workload_requests if r.get("steady", False)]
+        delayed_requests = [r for r in workload_requests if not r.get("steady", False)]
+    else:
+        steady_requests = list(workload_requests)
+        delayed_requests = []
 
     # Sort each group by (arrival_ms, fixture_index)
     steady_requests.sort(key=lambda r: (r["arrival_ms"], r.get("fixture_index", 0)))
@@ -129,24 +133,22 @@ def run_replay(
 
         due = []
 
-        # Release steady requests before trigger
-        if not pressure_triggered:
-            while steady_idx < len(steady_requests):
-                req = steady_requests[steady_idx]
-                if req["arrival_ms"] <= current_time + 1e-6:
-                    # Strip 'steady' before passing to engine (anti-cheat E3)
-                    due.append({k: v for k, v in req.items() if k != "steady"})
-                    steady_idx += 1
-                else:
-                    break
-        else:
-            # After trigger: release delayed requests at trigger_time_ms + offset
+        # Always release due steady/normal requests
+        while steady_idx < len(steady_requests):
+            req = steady_requests[steady_idx]
+            if req["arrival_ms"] <= current_time + 1e-6:
+                due.append({k: v for k, v in req.items() if k != "steady"})
+                steady_idx += 1
+            else:
+                break
+
+        # After trigger on pressure workloads: release delayed requests at trigger_time_ms + offset
+        if is_pressure and pressure_triggered:
             while delayed_idx < len(delayed_requests):
                 req = delayed_requests[delayed_idx]
                 absolute_arrival = trigger_time_ms + req["arrival_ms"]
                 if absolute_arrival <= current_time + 1e-6:
                     due.append({k: v for k, v in req.items() if k != "steady"})
-                    # Record the absolute scheduled time
                     request_data[req["request_id"]]["scheduled_arrival_ms"] = absolute_arrival
                     delayed_idx += 1
                 else:

@@ -121,27 +121,22 @@ class KVCacheManager:
         """Pack DynamicCache objects with left-padding."""
         from transformers import DynamicCache
 
-        # Create new empty DynamicCache for the batch
+        # Measure true tensor seq_lens directly from layer 0
+        seq_lens = [c.layers[0].keys.shape[2] for c in caches]
+        max_len = max(seq_lens)
+
         batched_cache = DynamicCache()
-        
-        # Get number of layers from first cache
         num_layers = len(caches[0].layers)
-        
-        # Initialize layers in batched_cache
-        for _ in range(num_layers):
-            batched_cache.layers.append(type(caches[0].layers[0])())
 
         for layer_idx in range(num_layers):
-            # Get keys and values for this layer from all caches
             layer_keys = []
             layer_values = []
-            
+
             for cache in caches:
                 layer = cache.layers[layer_idx]
-                keys = layer.keys  # shape: (1, num_kv_heads, seq_len, head_dim)
-                values = layer.values  # shape: (1, num_kv_heads, seq_len, head_dim)
-                
-                # Left-pad to max_len along dim=2 (seq_len)
+                keys = layer.keys
+                values = layer.values
+
                 seq_len = keys.shape[2]
                 if seq_len < max_len:
                     pad_len = max_len - seq_len
@@ -154,17 +149,13 @@ class KVCacheManager:
                         torch.zeros(pad_shape, dtype=values.dtype, device=values.device),
                         values
                     ], dim=2)
-                
+
                 layer_keys.append(keys)
                 layer_values.append(values)
-            
-            # Concatenate along batch dimension (dim=0)
-            batched_keys = torch.cat(layer_keys, dim=0)  # (B, num_kv_heads, max_len, head_dim)
-            batched_values = torch.cat(layer_values, dim=0)
-            
-            # Assign to batched cache layer
-            batched_cache.layers[layer_idx].keys = batched_keys
-            batched_cache.layers[layer_idx].values = batched_values
+
+            batched_keys = torch.cat(layer_keys, dim=0).contiguous()
+            batched_values = torch.cat(layer_values, dim=0).contiguous()
+            batched_cache.update(batched_keys, batched_values, layer_idx)
 
         return batched_cache, seq_lens, max_len
 
@@ -233,24 +224,18 @@ class KVCacheManager:
         
         # Create individual caches
         individual_caches = [DynamicCache() for _ in range(batch_size)]
-        for cache in individual_caches:
-            for _ in range(num_layers):
-                cache.layers.append(type(batched_cache.layers[0])())
 
         for layer_idx in range(num_layers):
-            batched_keys = batched_cache.layers[layer_idx].keys  # (B, num_kv_heads, max_len, head_dim)
+            batched_keys = batched_cache.layers[layer_idx].keys
             batched_values = batched_cache.layers[layer_idx].values
-            
+            total_len = batched_keys.shape[2]  # max_len + 1 after decode step
+
             for i in range(batch_size):
-                # Rightmost (old_seq_len + 1) positions after forward pass
                 new_seq_len = old_seq_lens[i] + 1
-                start = max_len - new_seq_len
-                
-                keys = batched_keys[i:i+1, :, start:, :]  # (1, num_kv_heads, new_seq_len, head_dim)
-                values = batched_values[i:i+1, :, start:, :]
-                
-                individual_caches[i].layers[layer_idx].keys = keys
-                individual_caches[i].layers[layer_idx].values = values
+                start = total_len - new_seq_len
+                keys = batched_keys[i:i+1, :, start:, :].contiguous()
+                values = batched_values[i:i+1, :, start:, :].contiguous()
+                individual_caches[i].update(keys, values, layer_idx)
 
         return individual_caches
 
