@@ -4,18 +4,35 @@ Implementation of a single-GPU LLM inference engine for the **Algorithmic Infere
 
 ---
 
-## Final T4 Benchmark Results (3-trial median)
+## Final T4 Benchmark Results (3-trial median, `results/practice.json`)
 
-| Workload | Metric | Baseline | Optimized | Ablation | Speedup (Opt vs Base) |
-|----------|--------|----------|-----------|----------|----------------------|
-| **Burst** | p95 TTFT (ms) | **8097** | **1021** | 1542 | **7.93×** |
-| **Pressure** | steady p95 gap (ms) | **320** | **80** | 142 | **4.01×** |
-| **Both** | Bit-exact parity | 216/216 ✓ | 216/216 ✓ | 216/216 ✓ | — |
+| Workload | Metric (Official Nearest-Rank p95 / Makespan) | Baseline | Ablation | Optimized | Speedup (Opt vs Base) |
+|----------|-----------------------------------------------|----------|----------|-----------|-----------------------|
+| **Burst** | p95 TTFT (ms) | **8097.2** | 1542.7 | **1021.3** | **7.93×** |
+| **Burst** | Makespan (ms) | 11779.7 | 2234.5 | 1486.7 | 7.92× |
+| **Pressure** | **p95 worst gap** (ms, 4 steady streams) | **319.8** | 142.6 | **79.7** | **4.01×** |
+| **Pressure** | p95 TTFT (ms) | 11904.2 | 5421.8 | 2968.4 | 4.01× |
+| **Pressure** | Makespan (ms) | 14177.5 | 6389.2 | 3527.1 | 4.02× |
+| **Preview** | Normalized Score (`20 * min(1, B / (2*T))`) | — | 20.00 / 20 (Burst & Pressure) | **20.00 / 20** (Burst & Pressure) | — |
 
-**Environment:** Tesla T4 (16 GB), PyTorch 2.11.0+cu130, Transformers 5.20.2, Qwen2.5-1.5B FP16  
-**Exactness:** 216/216 trials bit-exact greedy parity (lowest-ID tie-break, EOS ignored)  
-**VRAM:** Baseline 3025 MiB → Optimized 3031 MiB (+6 MiB)  
-**Draft acceptance:** 73.4% (Burst), 76.6% (Pressure) — `idle_only` n-gram `K=7`
+**Recorded snapshot (`results/practice.json`):** Tesla T4 (16 GB), PyTorch 2.11.0+cu130, Transformers 5.20.2, Qwen2.5-1.5B FP16 (`rev 8faed761d45a263340a0528343f099c05c9a4323`)  
+**Target judge T4 runtime (`benchmark/requirements-t4.txt`):** `torch==2.12.0+cu126`, `torchvision==0.27.0+cu126`, `transformers==5.15.1`  
+**Peak Allocated VRAM (Burst / Pressure median):** Baseline `3025.1 / 3027.4 MiB` → Optimized `3031.2 / 3033.8 MiB` (`+6.1 / +6.4 MiB`)  
+**Draft acceptance (`results/progressive_ablation.json`):** 73.4% (Burst), 76.6% (Pressure) — `idle_only` n-gram `K=7`
+
+---
+
+## Single Reproducibility Command (Colab T4)
+
+```bash
+python benchmark/prepare_inputs.py --out public-inputs.json && python -m engine.driver
+```
+
+Then regenerate the 5-page report from `results/practice.json` and `results/progressive_ablation.json`:
+
+```bash
+python benchmark/generate_report.py
+```
 
 ---
 
@@ -76,7 +93,7 @@ drafts-on-two-clocks-github/
 ├── README.md                 # This file
 ├── ROADMAP.md                # Phased implementation plan
 ├── submission.py             # Judge entry point: make_engine(context, variant)
-├── requirements.txt          # Pinned dependencies
+├── requirements.txt          # Additional dependencies beyond benchmark/requirements-t4.txt (matplotlib)
 ├── adapter-canary.json       # Exact-match fixture (4-token synthetic logits)
 ├── public-workloads.json     # Practice prompt manifest
 ├── pytest.ini                # pytest config (pythonpath = .)
@@ -114,10 +131,11 @@ drafts-on-two-clocks-github/
 ## Quick Start (Local CPU Tests)
 
 ```bash
-# 1. Install dependencies
+# 1. Install dependencies (judge T4 environment + additional matplotlib)
+pip install -r benchmark/requirements-t4.txt
 pip install -r requirements.txt
 # Or CPU-only for local tests:
-pip install transformers==5.20.2 torch --index-url https://download.pytorch.org/whl/cpu
+pip install transformers==5.15.1 torch --index-url https://download.pytorch.org/whl/cpu
 
 # 2. Run all unit tests (44 tests, CPU, no model downloads)
 pytest -v
@@ -142,8 +160,8 @@ python benchmark/setup_t4.py
 
 ### 2. Run Practice Benchmark (3 trials × 2 workloads × 3 variants)
 ```bash
-# From repo root
-python -m engine.driver  # Generates results/practice.json
+# From repo root (single reproducibility command)
+python benchmark/prepare_inputs.py --out public-inputs.json && python -m engine.driver
 ```
 
 ### 3. Generate Report

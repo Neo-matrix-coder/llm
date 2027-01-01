@@ -1,5 +1,3 @@
---extra-index-url https://download.pytorch.org/whl/cu126
-torch==2.11.0+cu130
-torchvision==0.16.0+cu130
-transformers==5.20.2
-matplotlib==3.8.0
+# The inference engine itself needs no extra dependencies beyond benchmark/requirements-t4.txt.
+# Additional dependency for benchmark/generate_report.py:
+matplotlib>=3.8.0
