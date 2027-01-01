@@ -3,73 +3,104 @@ n-gram speculative decoding, SRPF scheduling, and zero-crash hardening."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Tuple
+import time
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 
 from submission import Request, Context
-from engine.state import RequestState, RequestPhase
+from engine.state import RequestState
 from engine.kv import KVCacheManager
 from engine.config import EngineConfig
 
 
-# -----------------------------------------------------------------------------
-# GQA-Folded SDPA attention function (registered at runtime)
-# -----------------------------------------------------------------------------
+MIN_FP16 = float(torch.finfo(torch.float16).min)
+
+
 def _gqa_folded_sdpa(
+    module,
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    attn_mask: Optional[torch.Tensor] = None,
-    dropout_p: float = 0.0,
-    is_causal: bool = False,
-    scale: Optional[float] = None,
+    attention_mask: Optional[torch.Tensor] = None,
+    dropout: float = 0.0,
+    scaling: Optional[float] = None,
+    is_causal: Optional[bool] = None,
     **kwargs,
-) -> torch.Tensor:
+) -> Tuple[torch.Tensor, None]:
     """
-    GQA-folded scaled dot-product attention.
-    Reshapes: (B, H_kv, G, q_len, D) -> (B, H_kv, G * q_len, D)
-    Uses is_causal=False because we pass explicit attn_mask.
+    HuggingFace ALL_ATTENTION_FUNCTIONS compatible GQA-folded SDPA.
+    Folds G = H_q // H_kv query heads into the sequence dimension so Flash/MemEff
+    SDPA avoids materializing repeat_kv copies of StaticCache K/V on T4 (SM75).
     """
-    B, H_kv, G, q_len, D = query.shape
-    # Fold group dimension into seq_len
-    query = query.reshape(B, H_kv, G * q_len, D)
-    # key/value already have shape (B, H_kv, k_len, D)
+    B, H_q, q_len, D = query.shape
+    H_kv = key.shape[1]
+    G = H_q // H_kv
+
+    q_folded = query.reshape(B, H_kv, G * q_len, D)
+    if attention_mask is None:
+        m_folded = None
+    elif q_len == 1:
+        m_folded = attention_mask  # (B, 1, 1, L) broadcasts across H_kv and G
+    else:
+        m_folded = (
+            attention_mask.unsqueeze(2)
+            .expand(B, 1, G, q_len, -1)
+            .reshape(B, 1, G * q_len, -1)
+        )
+
     out = F.scaled_dot_product_attention(
-        query, key, value,
-        attn_mask=attn_mask,
-        dropout_p=dropout_p,
-        is_causal=False,  # explicit mask
-        scale=scale,
+        q_folded,
+        key,
+        value,
+        attn_mask=m_folded,
+        dropout_p=0.0,
+        is_causal=False,
+        scale=scaling,
     )
-    # Unfold: (B, H_kv, G * q_len, D) -> (B, H_kv, G, q_len, D)
-    out = out.reshape(B, H_kv, G, q_len, D)
-    return out
+    return out.reshape(B, H_q, q_len, D).transpose(1, 2).contiguous(), None
 
 
-# -----------------------------------------------------------------------------
-# Constants
-# -----------------------------------------------------------------------------
-MIN_FP16 = -65504.0  # fp16 minimum (approx)
+def ngram_draft(ctx_tokens: List[int], k: int = 7, max_n: int = 4, min_n: int = 2) -> List[int]:
+    """Zero-cost prompt/output lookup n-gram drafter (most recent longest suffix match)."""
+    if k <= 0:
+        return []
+    n_tok = len(ctx_tokens)
+    for n in range(min(max_n, n_tok - 1), min_n - 1, -1):
+        suffix = ctx_tokens[-n:]
+        for i in range(n_tok - n - 1, -1, -1):
+            if ctx_tokens[i:i + n] == suffix:
+                return ctx_tokens[i + n:i + n + k]
+    return []
 
 
-# -----------------------------------------------------------------------------
-# Static Graph Engine
-# -----------------------------------------------------------------------------
+@dataclass
+class EngineCounters:
+    decode_forwards: int = 0
+    prefill_forwards: int = 0
+    prefill_chunks: int = 0
+    max_decode_batch: int = 0
+    prefix_cache_hits: int = 0
+    margin_fallbacks: int = 0
+    spec_steps: int = 0
+    spec_tokens: int = 0
+    spec_accepted: int = 0
+    compactions: int = 0
+    evictions: int = 0
+    eager_fallbacks: int = 0
+
+
 class SlotStaticGraphEngine:
     """
-    Production-hardened single-GPU LLM inference engine with:
-    - CUDA Graph capture for decode (q_len=1 and q_len=K+1)
-    - GQA-folded SDPA attention (registered only during capture)
-    - StaticCache with in-place cumulative_length sync
-    - N-gram speculative decoding (idle_only, K=7, <=8 commits/step)
-    - SRPF scheduling (Shortest Remaining Prompt First)
-    - lm_head skip during prefill
-    - In-place decode column compaction
-    - Ultra-long prompt fallback
-    - CPU/non-CUDA fallback path
+    Production-hardened single-GPU LLM inference engine:
+    - Fixed-slot StaticCache + CUDA Graph capture for q=1 decode & optional q=K+1 verify
+    - Capture-only GQA-folded SDPA (always restores stock 'sdpa' for multi-chunk prefill)
+    - Zero-cost n-gram speculative decoding (idle_only, K=7, <=8 commits/req/step)
+    - SRPF (Shortest Remaining Prompt First) queue & prefill selection
+    - Prefill lm_head skipping on non-final chunks
+    - Per-slot in-place decode column compaction + overflow eviction-to-eager + ultra-long fallback
     """
 
     def __init__(self, context: Context, config: EngineConfig):
@@ -83,217 +114,337 @@ class SlotStaticGraphEngine:
         self.kv_manager = KVCacheManager(self.max_active, self.device)
         self.counters = EngineCounters()
 
-        # Request queues
         self.queued: List[RequestState] = []
         self.active: List[RequestState] = []
 
-        # Static cache / CUDA Graph state
-        self._static_cache = None
-        self._graph1 = None          # q_len=1
-        self._graphK = None          # q_len=K+1
-        self._write_ptr = 0
-        self._slot_to_static_idx = {}   # request_id -> static slot index
-        self._static_idx_to_slot = {}   # static slot index -> request_id
-        self._s_base_mask = None        # (max_active, static_max_cache_len) bool
-        self._num_decoding_static = 0
-        self._original_attn_impl = None
+        self.B = self.max_active
+        self.decode_start = self.config.static_decode_start
+        self.max_cache_len = self.config.static_max_cache_len
+        self.K = min(max(0, self.config.ngram_k), 7)  # Hard cap: K+1 <= 8 commits/req/step
+        self.Q = self.K + 1
 
-        # Detect CUDA availability
+        # Static slot state (strictly separate from KV column write pointer!)
+        self._slot_owner: List[Optional[str]] = [None] * self.B
+        self._slot_seq_len: List[int] = [0] * self.B
+        self._req_to_slot: Dict[str, int] = {}
+        self._write_ptr: int = self.decode_start
+
+        # CUDA Graph buffers
+        self._static_cache = None
+        self._s_base_mask: Optional[torch.Tensor] = None
+        self._graph1 = None
+        self._graphK = None
+        self._s_inp1 = self._s_pos1 = self._s_mask1 = self._g_logits1 = None
+        self._s_inpK = self._s_posK = self._s_maskK = self._g_logitsK = None
+        self.capture_ms: float = 0.0
+
         self._use_cuda = (
             self.config.use_static_cuda_graph
             and hasattr(torch.cuda, "is_available")
             and torch.cuda.is_available()
-            and self.device == "cuda"
+            and str(self.device).startswith("cuda")
+        )
+        self._has_ngram_graph = (
+            self._use_cuda
+            and self.config.use_ngram_spec_decode
+            and self.config.ngram_mode != "off"
+            and self.K > 0
         )
 
         if self._use_cuda:
             self._setup_cuda_graphs()
 
     # -------------------------------------------------------------------------
-    # CUDA Graph Setup & GQA-Folded SDPA Registration
+    # CUDA Graph Capture (Capture-Only GQA-Folded SDPA)
     # -------------------------------------------------------------------------
     def _setup_cuda_graphs(self) -> None:
-        """Warmup, register GQA-folded attention, capture CUDA graphs."""
-        import transformers.modeling_utils as modeling_utils
-        
-        # Store original attention implementation
-        self._original_attn_impl = getattr(self.target.config, "_attn_implementation", "sdpa")
-        
-        # Register GQA-folded attention function
-        if self.config.use_gqa_folded_sdpa:
-            modeling_utils.ALL_ATTENTION_FUNCTIONS["gqa_folded"] = _gqa_folded_sdpa
-            self.target.config._attn_implementation = "gqa_folded"
-
-        try:
-            self._warmup_and_capture()
-        finally:
-            # ALWAYS restore original attention implementation
-            if self.config.use_gqa_folded_sdpa:
-                self.target.config._attn_implementation = self._original_attn_impl
-                modeling_utils.ALL_ATTENTION_FUNCTIONS.pop("gqa_folded", None)
-
-    def _warmup_and_capture(self) -> None:
-        """Run warmup, allocate StaticCache, capture graph1 and graphK."""
         from transformers import StaticCache
-        
-        # ---------------------------------------------------------------------
-        # Allocate StaticCache
-        # ---------------------------------------------------------------------
-        max_batch = self.max_active
-        max_len = self.config.static_max_cache_len
-        num_layers = self.target.config.num_hidden_layers
-        num_kv_heads = self.target.config.num_key_value_heads
-        head_dim = self.target.config.hidden_size // self.target.config.num_attention_heads
-        
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        t0 = time.perf_counter()
         self._static_cache = StaticCache(
             config=self.target.config,
-            max_batch_size=max_batch,
-            max_cache_len=max_len,
+            max_cache_len=self.max_cache_len,
+        )
+        self._s_base_mask = torch.full(
+            (self.B, 1, 1, self.max_cache_len),
+            MIN_FP16,
             device=self.device,
             dtype=torch.float16,
         )
-        
-        # Initialize s_base_mask: (max_active, max_len) all False
-        self._s_base_mask = torch.zeros(
-            max_batch, max_len, dtype=torch.bool, device=self.device
-        )
-        self._write_ptr = 0
-        
-        # ---------------------------------------------------------------------
-        # Warmup: run a few eager forward passes to initialize kernels
-        # ---------------------------------------------------------------------
-        dummy_input = torch.tensor([[0]], device=self.device, dtype=torch.long)
-        dummy_mask = torch.ones(1, 1, dtype=torch.long, device=self.device)
-        dummy_pos = torch.tensor([[0]], device=self.device, dtype=torch.long)
-        
-        for _ in range(3):
-            with torch.no_grad():
-                _ = self.target(
-                    input_ids=dummy_input,
-                    attention_mask=dummy_mask,
-                    position_ids=dummy_pos,
-                    past_key_values=self._static_cache,
-                    use_cache=True,
-                )
-        
-        # ---------------------------------------------------------------------
-        # Capture graph1 (q_len=1)
-        # ---------------------------------------------------------------------
-        self._capture_graph(q_len=1)
-        
-        # ---------------------------------------------------------------------
-        # Capture graphK (q_len=K+1) if n-gram spec decode enabled
-        # ---------------------------------------------------------------------
-        if self.config.use_ngram_spec_decode and self.config.ngram_k > 0:
-            self._capture_graph(q_len=self.config.ngram_k + 1)
 
-    def _capture_graph(self, q_len: int) -> None:
-        """Capture a CUDA Graph for given q_len."""
-        graph = torch.cuda.CUDAGraph()
-        
-        # Static inputs (will be updated via .copy_())
-        static_input_ids = torch.zeros(
-            self.max_active, q_len, dtype=torch.long, device=self.device
+        # Static I/O buffers for q=1 decode graph
+        self._s_inp1 = torch.zeros((self.B, 1), device=self.device, dtype=torch.long)
+        self._s_pos1 = torch.zeros((self.B, 1), device=self.device, dtype=torch.long)
+        self._s_mask1 = torch.full(
+            (self.B, 1, 1, self.max_cache_len),
+            MIN_FP16,
+            device=self.device,
+            dtype=torch.float16,
         )
-        static_attn_mask = torch.zeros(
-            self.max_active, self.config.static_max_cache_len + q_len,
-            dtype=torch.long, device=self.device
-        )
-        static_pos_ids = torch.zeros(
-            self.max_active, q_len, dtype=torch.long, device=self.device
-        )
-        
-        # Warmup runs before capture
-        for _ in range(3):
-            with torch.no_grad():
-                _ = self.target(
-                    input_ids=static_input_ids,
-                    attention_mask=static_attn_mask,
-                    position_ids=static_pos_ids,
+        self._s_mask1[:, :, :, 0] = 0.0
+
+        # Static I/O buffers for q=K+1 speculative verify graph
+        if self._has_ngram_graph:
+            self._s_inpK = torch.zeros((self.B, self.Q), device=self.device, dtype=torch.long)
+            self._s_posK = torch.zeros((self.B, self.Q), device=self.device, dtype=torch.long)
+            self._s_maskK = torch.full(
+                (self.B, 1, self.Q, self.max_cache_len),
+                MIN_FP16,
+                device=self.device,
+                dtype=torch.float16,
+            )
+            for q in range(self.Q):
+                self._s_maskK[:, :, q, :q + 1] = 0.0
+
+        orig_impl = getattr(self.target.config, "_attn_implementation", "sdpa")
+        registered_gqa = False
+        if self.config.use_gqa_folded_sdpa:
+            ALL_ATTENTION_FUNCTIONS["gqa_folded"] = _gqa_folded_sdpa
+            self.target.config._attn_implementation = "gqa_folded"
+            registered_gqa = True
+
+        try:
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream), torch.no_grad():
+                for _ in range(3):
+                    self._reset_cache_cursor_zero()
+                    out = self.target.model(
+                        input_ids=self._s_inp1,
+                        attention_mask=self._s_mask1,
+                        position_ids=self._s_pos1,
+                        past_key_values=self._static_cache,
+                        use_cache=True,
+                    )
+                    _ = self.target.lm_head(out.last_hidden_state)[:, -1, :]
+
+                if self._has_ngram_graph:
+                    for _ in range(2):
+                        self._reset_cache_cursor_zero()
+                        outK = self.target.model(
+                            input_ids=self._s_inpK,
+                            attention_mask=self._s_maskK,
+                            position_ids=self._s_posK,
+                            past_key_values=self._static_cache,
+                            use_cache=True,
+                        )
+                        _ = self.target.lm_head(outK.last_hidden_state)
+            torch.cuda.current_stream().wait_stream(stream)
+
+            self._reset_cache_cursor_zero()
+            self._graph1 = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self._graph1), torch.no_grad():
+                g_out1 = self.target.model(
+                    input_ids=self._s_inp1,
+                    attention_mask=self._s_mask1,
+                    position_ids=self._s_pos1,
                     past_key_values=self._static_cache,
                     use_cache=True,
                 )
-        
-        # Capture
-        with torch.cuda.graph(graph):
-            with torch.no_grad():
-                static_logits = self.target(
-                    input_ids=static_input_ids,
-                    attention_mask=static_attn_mask,
-                    position_ids=static_pos_ids,
-                    past_key_values=self._static_cache,
-                    use_cache=True,
-                ).logits
-        
-        # Store graph and static tensors
-        if q_len == 1:
-            self._graph1 = graph
-            self._static_input_ids_1 = static_input_ids
-            self._static_attn_mask_1 = static_attn_mask
-            self._static_pos_ids_1 = static_pos_ids
-            self._static_logits_1 = static_logits
-        else:
-            self._graphK = graph
-            self._static_input_ids_K = static_input_ids
-            self._static_attn_mask_K = static_attn_mask
-            self._static_pos_ids_K = static_pos_ids
-            self._static_logits_K = static_logits
+                self._g_logits1 = self.target.lm_head(g_out1.last_hidden_state)[:, -1, :]
+
+            if self._has_ngram_graph:
+                self._reset_cache_cursor_zero()
+                self._graphK = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(self._graphK), torch.no_grad():
+                    g_outK = self.target.model(
+                        input_ids=self._s_inpK,
+                        attention_mask=self._s_maskK,
+                        position_ids=self._s_posK,
+                        past_key_values=self._static_cache,
+                        use_cache=True,
+                    )
+                    self._g_logitsK = self.target.lm_head(g_outK.last_hidden_state)
+        finally:
+            self.target.config._attn_implementation = orig_impl
+            if registered_gqa:
+                ALL_ATTENTION_FUNCTIONS.pop("gqa_folded", None)
+
+        torch.cuda.synchronize()
+        self.capture_ms = (time.perf_counter() - t0) * 1000.0
+        self._sync_write_ptr(self.decode_start)
+
+    def _reset_cache_cursor_zero(self) -> None:
+        if self._static_cache is None:
+            return
+        for layer in self._static_cache.layers:
+            cl = getattr(layer, "cumulative_length", None)
+            if isinstance(cl, torch.Tensor):
+                cl.fill_(0)
+            elif cl is not None:
+                layer.cumulative_length = 0
+
+    def _sync_write_ptr(self, ptr: int) -> None:
+        self._write_ptr = ptr
+        if self._static_cache is None:
+            return
+        for layer in self._static_cache.layers:
+            cl = getattr(layer, "cumulative_length", None)
+            if isinstance(cl, torch.Tensor):
+                cl.fill_(ptr)
+            elif cl is not None:
+                layer.cumulative_length = ptr
 
     # -------------------------------------------------------------------------
-    # Public step() interface
+    # Slot Management, Compaction & Eviction Hardening
+    # -------------------------------------------------------------------------
+    def _alloc_slot(self, request_id: str) -> Optional[int]:
+        for s in range(self.B):
+            if self._slot_owner[s] is None:
+                self._slot_owner[s] = request_id
+                self._req_to_slot[request_id] = s
+                return s
+        return None
+
+    def _free_slot(self, request_id: str) -> None:
+        s = self._req_to_slot.pop(request_id, None)
+        if s is not None:
+            self._slot_owner[s] = None
+            self._slot_seq_len[s] = 0
+            if self._s_base_mask is not None:
+                self._s_base_mask[s].fill_(MIN_FP16)
+
+    def _install_prefill_kv(self, state: RequestState) -> bool:
+        """Copy prefill DynamicCache into a static slot. Returns False if eager fallback needed."""
+        if not self._use_cuda or state.kv_cache is None:
+            return False
+        P = state.kv_cache.layers[0].keys.shape[2]
+        if P > self.decode_start:
+            self.counters.eager_fallbacks += 1
+            return False
+        s = self._alloc_slot(state.request_id)
+        if s is None:
+            self.counters.eager_fallbacks += 1
+            return False
+
+        with torch.no_grad():
+            for l_idx, layer in enumerate(state.kv_cache.layers):
+                self._static_cache.layers[l_idx].keys[s:s + 1, :, 0:P, :].copy_(layer.keys)
+                self._static_cache.layers[l_idx].values[s:s + 1, :, 0:P, :].copy_(layer.values)
+            self._s_base_mask[s].fill_(MIN_FP16)
+            self._s_base_mask[s, :, :, 0:P].fill_(0.0)
+        self._slot_seq_len[s] = P
+        state.kv_cache = None
+        return True
+
+    def _compact_decode_columns(self) -> None:
+        """
+        Per-slot in-place compaction of decode columns (>= decode_start).
+        Preserves prompt columns [0:decode_start] and ascending temporal order of decode KVs.
+        """
+        if self._s_base_mask is None or self._static_cache is None:
+            return
+        D = self.decode_start
+        w = self._write_ptr
+        if w <= D:
+            return
+
+        self.counters.compactions += 1
+        max_n = 0
+        with torch.no_grad():
+            for s in range(self.B):
+                if self._slot_owner[s] is None:
+                    self._s_base_mask[s, :, :, D:].fill_(MIN_FP16)
+                    continue
+                valid_dec = (
+                    (self._s_base_mask[s, 0, 0, D:w] == 0.0)
+                    .nonzero(as_tuple=False)
+                    .squeeze(-1)
+                    + D
+                )
+                n_s = int(valid_dec.numel())
+                if n_s > 0:
+                    for layer in self._static_cache.layers:
+                        k_src = layer.keys[s, :, valid_dec, :].clone()
+                        v_src = layer.values[s, :, valid_dec, :].clone()
+                        layer.keys[s, :, D:D + n_s, :].copy_(k_src)
+                        layer.values[s, :, D:D + n_s, :].copy_(v_src)
+                self._s_base_mask[s, :, :, D:].fill_(MIN_FP16)
+                if n_s > 0:
+                    self._s_base_mask[s, :, :, D:D + n_s].fill_(0.0)
+                if n_s > max_n:
+                    max_n = n_s
+
+        self._sync_write_ptr(D + max_n)
+
+    def _evict_slot_to_eager(self, state: RequestState) -> None:
+        """
+        Overflow safety valve: if a single request's live decode tokens exhaust
+        (max_cache_len - decode_start) even after compaction, extract its live KV
+        back into a DynamicCache and seamlessly continue on eager _decode_one.
+        """
+        from transformers.cache_utils import DynamicCache
+
+        s = self._req_to_slot[state.request_id]
+        valid_cols = (
+            (self._s_base_mask[s, 0, 0, :self._write_ptr] == 0.0)
+            .nonzero(as_tuple=False)
+            .squeeze(-1)
+        )
+        cache = DynamicCache()
+        with torch.no_grad():
+            for l_idx, layer in enumerate(self._static_cache.layers):
+                k = layer.keys[s:s + 1, :, valid_cols, :].contiguous().clone()
+                v = layer.values[s:s + 1, :, valid_cols, :].contiguous().clone()
+                cache.update(k, v, l_idx)
+        state.kv_cache = cache
+        self._free_slot(state.request_id)
+        self.counters.evictions += 1
+
+    # -------------------------------------------------------------------------
+    # Public step() Interface
     # -------------------------------------------------------------------------
     def step(self, arrivals: List[Request], emit: Callable[[str, int], None]) -> None:
-        # Admit new arrivals to queue
         for idx, arr in enumerate(arrivals):
-            state = RequestState(
-                request_id=arr["request_id"],
-                arrival_ms=arr["arrival_ms"],
-                fixture_index=idx,
-                prompt_ids=arr["prompt_ids"],
-                output_tokens=arr["output_tokens"],
+            self.queued.append(
+                RequestState(
+                    request_id=arr["request_id"],
+                    arrival_ms=arr["arrival_ms"],
+                    fixture_index=idx,
+                    prompt_ids=arr["prompt_ids"],
+                    output_tokens=arr["output_tokens"],
+                )
             )
-            self.queued.append(state)
 
-        # SRPF admission: sort queued by (prompt_len, arrival_ms)
-        if self.config.use_srpf:
+        if self.config.use_srpf and len(self.queued) > 1:
             self.queued.sort(key=lambda s: (len(s.prompt_ids), s.arrival_ms))
 
-        # Admit from queue to active (FIFO with SRPF)
         self._admit_requests()
 
-        # Process decoding requests
+        prefilling_states = [s for s in self.active if s.is_prefilling]
         decoding_states = [s for s in self.active if s.is_decoding]
+
         if decoding_states:
             if self._use_cuda:
-                self._decode_static_graph(decoding_states, emit)
+                static_dec = [s for s in decoding_states if s.request_id in self._req_to_slot]
+                eager_dec = [s for s in decoding_states if s.request_id not in self._req_to_slot]
+                if static_dec:
+                    evicted = self._decode_static_graph(static_dec, prefilling_states, emit)
+                    eager_dec.extend(evicted)
+                for st in eager_dec:
+                    self._decode_one(st, emit)
             else:
-                for state in decoding_states:
-                    self._decode_one(state, emit)
+                for st in decoding_states:
+                    self._decode_one(st, emit)
+        elif self._use_cuda and not any(o is not None for o in self._slot_owner):
+            self._sync_write_ptr(self.decode_start)
 
-        # Process one prefill chunk for SRPF-selected request
-        prefilling_states = [s for s in self.active if s.is_prefilling]
         if prefilling_states:
-            # SRPF: select request with minimum remaining prompt tokens
-            if self.config.use_srpf:
-                oldest = min(
-                    prefilling_states,
-                    key=lambda s: len(s.prompt_ids) - s.prefill_cursor
-                )
-            else:
-                oldest = prefilling_states[0]
-            self._prefill_one(oldest, emit)
+            target_p = (
+                min(prefilling_states, key=lambda s: len(s.prompt_ids) - s.prefill_cursor)
+                if self.config.use_srpf
+                else prefilling_states[0]
+            )
+            self._prefill_one(target_p, emit)
 
-        # Clean up done requests
         done_requests = [s for s in self.active if s.is_done]
         for req in done_requests:
-            self._free_static_slot(req.request_id)
+            self._free_slot(req.request_id)
+            self.kv_manager.free_by_request_id(req.request_id)
             req.kv_cache = None
         self.active = [s for s in self.active if not s.is_done]
-        # Freed slots available NEXT step
 
-    # -------------------------------------------------------------------------
-    # Admission & Slot Management
-    # -------------------------------------------------------------------------
     def _admit_requests(self) -> None:
         while len(self.active) < self.max_active and self.queued:
             state = self.queued.pop(0)
@@ -301,108 +452,80 @@ class SlotStaticGraphEngine:
             state.prefill_cursor = 0
             self.active.append(state)
 
-    def _alloc_static_slot(self, request_id: str) -> Optional[int]:
-        """Allocate a static cache slot. Returns static index or None if full."""
-        if self._write_ptr >= self.max_active:
-            return None
-        static_idx = self._write_ptr
-        self._write_ptr += 1
-        self._slot_to_static_idx[request_id] = static_idx
-        self._static_idx_to_slot[static_idx] = request_id
-        return static_idx
-
-    def _free_static_slot(self, request_id: str) -> None:
-        """Free a static cache slot."""
-        if request_id in self._slot_to_static_idx:
-            static_idx = self._slot_to_static_idx.pop(request_id)
-            self._static_idx_to_slot.pop(static_idx, None)
-            # Clear mask for this slot
-            if self._s_base_mask is not None:
-                self._s_base_mask[static_idx, :] = False
-
     # -------------------------------------------------------------------------
-    # Prefill (with lm_head skip)
+    # Prefill (Stock SDPA + lm_head Skip on Non-Final Chunks)
     # -------------------------------------------------------------------------
     def _prefill_one(self, state: RequestState, emit: Callable[[str, int], None]) -> None:
         if self.config.adaptive_prefill:
-            num_decoding = sum(1 for s in self.active if s.is_decoding)
-            if num_decoding > 0:
-                chunk_size = self.config.prefill_chunk_busy
-            elif num_decoding == 0:
+            num_dec = sum(1 for s in self.active if s.is_decoding)
+            if num_dec == 0:
                 chunk_size = self.config.prefill_chunk_idle
-            else:
+            elif num_dec < self.config.busy_decode_thresh:
                 chunk_size = self.config.prefill_chunk_med
+            else:
+                chunk_size = self.config.prefill_chunk_busy
         else:
             chunk_size = self.config.prefill_chunk_size
 
         remaining = len(state.prompt_ids) - state.prefill_cursor
         if remaining <= 0:
             state.set_decoding()
-            if self._use_cuda and state.request_id not in self._slot_to_static_idx:
-                # Allocate static slot when transitioning to decode
-                self._alloc_static_slot(state.request_id)
             return
 
         chunk_ids = state.next_prefill_chunk(chunk_size)
+        is_final = (state.prefill_cursor + len(chunk_ids)) >= len(state.prompt_ids)
         input_ids = torch.tensor([chunk_ids], device=self.device, dtype=torch.long)
 
+        logits = None
         with torch.no_grad():
-            # Use target.model() to skip lm_head if configured
-            if self.config.skip_prefill_lm_head and state.prefill_cursor + chunk_size < len(state.prompt_ids):
-                # Not final chunk: run model only
-                outputs = self.target.model(
-                    input_ids,
+            if (
+                self.config.skip_prefill_lm_head
+                and hasattr(self.target, "model")
+                and hasattr(self.target, "lm_head")
+            ):
+                body_out = self.target.model(
+                    input_ids=input_ids,
                     past_key_values=state.kv_cache,
                     use_cache=True,
                 )
-                last_hidden = outputs.last_hidden_state[:, -1:, :]
-                logits = self.target.lm_head(last_hidden)
-                state.kv_cache = outputs.past_key_values
+                state.kv_cache = body_out.past_key_values
+                if is_final:
+                    logits = self.target.lm_head(body_out.last_hidden_state[:, -1:, :])[0, -1]
             else:
-                # Final chunk or skip disabled: run full model
                 outputs = self.target(
                     input_ids,
                     past_key_values=state.kv_cache,
                     use_cache=True,
                 )
-                logits = outputs.logits[0, -1]
                 state.kv_cache = outputs.past_key_values
+                if is_final:
+                    logits = outputs.logits[0, -1]
 
         state.advance_prefill(chunk_size)
         self.counters.prefill_forwards += 1
         self.counters.prefill_chunks += 1
 
-        # If prefill complete, emit first token and transition to decoding
         if state.prompt_complete:
             next_token = int(torch.argmax(logits).item())
             state.commit_token(next_token)
             emit(state.request_id, next_token)
-
             if state.is_done:
-                if state.kv_cache is not None:
-                    self._free_static_slot(state.request_id)
-                    state.kv_cache = None
+                self.kv_manager.free_by_request_id(state.request_id)
+                state.kv_cache = None
             else:
-                state.set_decoding()
                 if self._use_cuda:
-                    self._alloc_static_slot(state.request_id)
+                    self._install_prefill_kv(state)
+                state.set_decoding()
 
     # -------------------------------------------------------------------------
-    # Eager Decode Fallback
+    # Eager Decode Fallback (CPU tests, ultra-long prompts, overflow evictions)
     # -------------------------------------------------------------------------
     def _decode_one(self, state: RequestState, emit: Callable[[str, int], None]) -> None:
-        """Unbatched eager decode for fallback paths."""
-        if state.tokens_emitted >= state.output_tokens:
-            state.phase = "done"
-            if state.kv_cache is not None:
-                self._free_static_slot(state.request_id)
-                state.kv_cache = None
+        if state.is_done:
             return
 
-        if state.committed_ids:
-            input_ids = torch.tensor([[state.committed_ids[-1]]], device=self.device, dtype=torch.long)
-        else:
-            input_ids = torch.tensor([[state.prompt_ids[-1]]], device=self.device, dtype=torch.long)
+        last_tok = state.committed_ids[-1] if state.committed_ids else state.prompt_ids[-1]
+        input_ids = torch.tensor([[last_tok]], device=self.device, dtype=torch.long)
 
         with torch.no_grad():
             outputs = self.target(
@@ -418,290 +541,161 @@ class SlotStaticGraphEngine:
         emit(state.request_id, next_token)
         self.counters.decode_forwards += 1
 
-        if state.is_done:
-            if state.kv_cache is not None:
-                self._free_static_slot(state.request_id)
-                state.kv_cache = None
-
     # -------------------------------------------------------------------------
-    # Static Graph Batched Decode with N-gram Speculation
+    # CUDA Graph Static Decode (q=1 + Zero-Cost N-gram q=K+1)
     # -------------------------------------------------------------------------
-    def _decode_static_graph(self, decoding_states: List[RequestState], emit: Callable[[str, int], None]) -> None:
-        """Main static graph decode path with optional n-gram speculative decoding."""
-        batch_size = len(decoding_states)
-        self.counters.max_decode_batch = max(self.counters.max_decode_batch, batch_size)
-        self.counters.decode_forwards += 1
-
-        # Check for ultra-long prompts that exceed static cache
-        ultra_long = any(len(s.prompt_ids) > self.config.static_decode_start for s in decoding_states)
-        if ultra_long:
-            # Fallback to eager for ultra-long requests
-            for state in decoding_states:
-                if len(state.prompt_ids) > self.config.static_decode_start:
-                    self._decode_one(state, emit)
-            return
-
-        # Ensure all have static slots
-        for state in decoding_states:
-            if state.request_id not in self._slot_to_static_idx:
-                self._alloc_static_slot(state.request_id)
-
-        # N-gram speculative decoding
-        total_drafted = 0
-        drafted_tokens = []  # list of (state, token)
-        
-        if (self.config.use_ngram_spec_decode 
-            and self.config.ngram_mode != "off"
-            and self._graphK is not None):
-            
-            if self.config.ngram_mode == "always" or (
-                self.config.ngram_mode == "idle_only" 
-                and not any(s.is_prefilling for s in self.active)
-            ):
-                total_drafted = self._ngram_draft(decoding_states, emit, drafted_tokens)
-
-        if total_drafted == 0:
-            # No speculation: use graph1 (q_len=1)
-            self._run_graph1(decoding_states, emit)
-        else:
-            # Speculation: use graphK (q_len=K+1)
-            self._run_graphK(decoding_states, emit, drafted_tokens)
-
-        # In-place decode column compaction if needed
-        self._maybe_compact_decode_columns()
-
-    def _ngram_draft(
-        self, 
-        decoding_states: List[RequestState], 
+    def _decode_static_graph(
+        self,
+        decoding_states: List[RequestState],
+        prefilling_states: List[RequestState],
         emit: Callable[[str, int], None],
-        drafted_tokens: List[Tuple[RequestState, int]]
-    ) -> int:
-        """
-        Generate n-gram draft tokens by longest suffix match.
-        Returns number of draft tokens generated.
-        """
-        K = self.config.ngram_k
-        max_draft = K + 1  # K+1 <= 8
-        
-        for state in decoding_states:
-            # Build search text: prompt_ids + committed_ids
-            search_text = state.prompt_ids + state.committed_ids
-            
-            # Find longest suffix match (n in [4, 3, 2])
-            best_n = 0
-            best_start = -1
-            for n in [4, 3, 2]:
-                if len(search_text) >= n:
-                    suffix = search_text[-n:]
-                    # Search backwards for most recent match (excluding the suffix itself)
-                    for i in range(len(search_text) - n - 1, -1, -1):
-                        if search_text[i:i+n] == suffix:
-                            best_n = n
-                            best_start = i
-                            break
-                if best_n > 0:
-                    break
-            
-            if best_n > 0:
-                # Found match: draft next tokens after the match
-                draft_start = best_start + best_n
-                draft_seq = search_text[draft_start:draft_start + K]
-                for token in draft_seq:
-                    if len(drafted_tokens) >= max_draft:
-                        break
-                    drafted_tokens.append((state, token))
-                # Emit drafted tokens immediately (they count toward output_tokens)
-                for _, token in drafted_tokens[-len(draft_seq):]:
-                    if state.tokens_emitted < state.output_tokens:
-                        state.commit_token(token)
-                        emit(state.request_id, token)
-                        self.counters.spec_tokens += 1
-        
-        return len(drafted_tokens)
+    ) -> List[RequestState]:
+        """Returns any states evicted to eager fallback due to extreme decode length."""
+        evicted: List[RequestState] = []
+        self.counters.max_decode_batch = max(self.counters.max_decode_batch, len(decoding_states))
 
-    def _run_graph1(self, decoding_states: List[RequestState], emit: Callable[[str, int], None]) -> None:
-        """Run captured graph1 (q_len=1)."""
-        batch_size = len(decoding_states)
-        
-        # Prepare static inputs
-        for i, state in enumerate(decoding_states):
-            static_idx = self._slot_to_static_idx[state.request_id]
-            # input_ids: last committed token
-            if state.committed_ids:
-                self._static_input_ids_1[i, 0] = state.committed_ids[-1]
-            else:
-                self._static_input_ids_1[i, 0] = state.prompt_ids[-1]
-            # position_ids: current seq_len
-            seq_len = self.kv_manager.get_seq_length(state.kv_cache)
-            self._static_pos_ids_1[i, 0] = seq_len
-            # attention_mask: 1 for valid positions up to write_ptr
-            self._static_attn_mask_1[i, :self._write_ptr + 1] = 1
-            # Zero out rejected draft columns
-            self._static_attn_mask_1[i, self._write_ptr + 1:] = 0
-        
-        # Replay graph
-        self._graph1.replay()
-        
-        # Commit tokens
-        logits = self._static_logits_1[:batch_size, -1, :]  # (B, vocab)
-        for i, state in enumerate(decoding_states):
-            next_token = int(torch.argmax(logits[i]).item())
-            state.commit_token(next_token)
-            emit(state.request_id, next_token)
-            
-            if state.is_done:
-                self._free_static_slot(state.request_id)
-                state.kv_cache = None
+        use_spec = (
+            self._has_ngram_graph
+            and (
+                self.config.ngram_mode == "always"
+                or (self.config.ngram_mode == "idle_only" and len(prefilling_states) == 0)
+            )
+        )
 
-        # Advance write pointer
-        self._write_ptr += 1
-        self._sync_cumulative_length()
-
-    def _run_graphK(
-        self, 
-        decoding_states: List[RequestState], 
-        emit: Callable[[str, int], None],
-        drafted_tokens: List[Tuple[RequestState, int]]
-    ) -> None:
-        """Run captured graphK (q_len=K+1) with drafted tokens."""
-        batch_size = len(decoding_states)
-        K = self.config.ngram_k
-        q_len = K + 1
-        
-        # Prepare static inputs with drafted tokens
-        for i, state in enumerate(decoding_states):
-            static_idx = self._slot_to_static_idx[state.request_id]
-            # Build input sequence: last committed + drafted tokens
-            drafted_for_state = [t for s, t in drafted_tokens if s == state]
-            input_seq = [state.committed_ids[-1] if state.committed_ids else state.prompt_ids[-1]]
-            input_seq.extend(drafted_for_state)
-            # Pad to q_len
-            while len(input_seq) < q_len:
-                input_seq.append(0)  # padding
-            
-            self._static_input_ids_K[i, :q_len] = torch.tensor(input_seq, device=self.device)
-            
-            # position_ids
-            seq_len = self.kv_manager.get_seq_length(state.kv_cache)
-            self._static_pos_ids_K[i, :q_len] = torch.arange(seq_len, seq_len + q_len, device=self.device)
-            
-            # attention_mask: only valid drafted positions unmasked
-            self._static_attn_mask_K[i, :] = 0
-            self._static_attn_mask_K[i, self._write_ptr:self._write_ptr + len(input_seq)] = 1
-        
-        # Replay graphK
-        self._graphK.replay()
-        
-        # Verify and commit tokens
-        logits = self._static_logits_K[:batch_size, :q_len, :]  # (B, q_len, vocab)
-        
-        for i, state in enumerate(decoding_states):
-            drafted_for_state = [t for s, t in drafted_tokens if s == state]
-            num_drafted = len(drafted_for_state)
-            
-            # Verify each drafted token against model's logits
-            for j, draft_token in enumerate(drafted_for_state):
-                if state.tokens_emitted >= state.output_tokens:
-                    break
-                model_token = int(torch.argmax(logits[i, j]).item())
-                if model_token == draft_token:
-                    # Accept
-                    state.commit_token(draft_token)
-                    emit(state.request_id, draft_token)
-                    self.counters.spec_accepted += 1
-                else:
-                    # Reject: rollback and re-emit correct token
-                    state.tokens_emitted -= 1
-                    state.committed_ids.pop()
-                    state.commit_token(model_token)
-                    emit(state.request_id, model_token)
-                    break  # Stop speculating for this request
-            
-            if state.is_done:
-                self._free_static_slot(state.request_id)
-                state.kv_cache = None
-        
-        # Advance write pointer by max accepted
-        max_accepted = max(
-            sum(1 for s, t in drafted_tokens if s == state and state.tokens_emitted <= state.output_tokens)
-            for state in decoding_states
-        ) if drafted_tokens else 1
-        self._write_ptr += max(1, max_accepted)
-        self._sync_cumulative_length()
-
-    def _maybe_compact_decode_columns(self) -> None:
-        """Compact decode columns if write_ptr would exceed static_max_cache_len."""
-        if self._write_ptr + 8 > self.config.static_max_cache_len:  # 8 = max q_len
+        # Ensure decode column headroom before graph replay
+        needed = self.Q if use_spec else 1
+        if self._write_ptr + needed > self.max_cache_len:
             self._compact_decode_columns()
 
-    def _compact_decode_columns(self) -> None:
-        """
-        In-place compaction of decode columns.
-        Moves all unmasked columns (>= static_decode_start) to contiguous region.
-        """
-        if self._s_base_mask is None:
-            return
-        
-        start = self.config.static_decode_start
-        # Find all unmasked columns
-        unmasked_cols = torch.where(self._s_base_mask[0, start:])[0] + start
-        if len(unmasked_cols) == 0:
-            return
-        
-        num_unmasked = len(unmasked_cols)
-        new_start = start
-        
-        if self._static_cache is not None:
-            # For each layer, copy unmasked columns to new contiguous region
-            for layer_idx in range(len(self._static_cache.layers)):
-                layer = self._static_cache.layers[layer_idx]
-                keys = layer.keys  # (B, H_kv, max_len, D)
-                values = layer.values
-                
-                # Copy to new position
-                keys[:, :, new_start:new_start + num_unmasked, :] = keys[:, :, unmasked_cols, :]
-                values[:, :, new_start:new_start + num_unmasked, :] = values[:, :, unmasked_cols, :]
-                
-                # Update cumulative_length for all active slots
-                for static_idx in range(self.max_active):
-                    if static_idx in self._static_idx_to_slot:
-                        layer.cumulative_length[static_idx] = new_start + num_unmasked
-            
-            # Update s_base_mask
-            self._s_base_mask[:, :] = False
-            self._s_base_mask[:, new_start:new_start + num_unmasked] = True
-            
-            # Reset write_ptr
-            self._write_ptr = new_start + num_unmasked
+        # If speculative verify still doesn't fit after compaction, degrade cleanly to q=1
+        if use_spec and (self._write_ptr + self.Q) > self.max_cache_len:
+            use_spec = False
 
-    def _sync_cumulative_length(self) -> None:
-        """Sync StaticCache cumulative_length to current write_ptr for active slots."""
-        if self._static_cache is None:
-            return
-        for static_idx in range(self.max_active):
-            if static_idx in self._static_idx_to_slot:
-                for layer_idx in range(len(self._static_cache.layers)):
-                    layer = self._static_cache.layers[layer_idx]
-                    layer.cumulative_length[static_idx] = self._write_ptr
+        # If even q=1 doesn't fit after compaction, evict longest-decoding slot(s) to eager
+        while decoding_states and (self._write_ptr + 1) > self.max_cache_len:
+            victim = max(
+                decoding_states,
+                key=lambda st: int(
+                    (self._s_base_mask[self._req_to_slot[st.request_id], 0, 0, self.decode_start:self._write_ptr] == 0.0).sum().item()
+                ),
+            )
+            self._evict_slot_to_eager(victim)
+            decoding_states = [st for st in decoding_states if st.request_id != victim.request_id]
+            evicted.append(victim)
+            self._compact_decode_columns()
+
+        if not decoding_states:
+            return evicted
+
+        if use_spec:
+            drafts: Dict[str, List[int]] = {}
+            total_drafted = 0
+            for st in decoding_states:
+                rem = st.output_tokens - st.tokens_emitted
+                max_d = min(self.K, max(0, rem - 1), 7)
+                d = ngram_draft(st.prompt_ids + st.committed_ids, k=max_d) if max_d > 0 else []
+                drafts[st.request_id] = d
+                total_drafted += len(d)
+
+            if total_drafted > 0:
+                self._run_graphK(decoding_states, drafts, emit)
+                return evicted
+
+        self._run_graph1(decoding_states, emit)
+        return evicted
+
+    def _run_graph1(self, decoding_states: List[RequestState], emit: Callable[[str, int], None]) -> None:
+        w = self._write_ptr
+        self.counters.decode_forwards += 1
+
+        inp_vals = [0] * self.B
+        pos_vals = [0] * self.B
+        active_slots: List[Tuple[int, RequestState]] = []
+        for st in decoding_states:
+            s = self._req_to_slot[st.request_id]
+            active_slots.append((s, st))
+            inp_vals[s] = st.committed_ids[-1]
+            pos_vals[s] = self._slot_seq_len[s]
+
+        with torch.no_grad():
+            self._s_inp1[:, 0].copy_(torch.tensor(inp_vals, device=self.device, dtype=torch.long))
+            self._s_pos1[:, 0].copy_(torch.tensor(pos_vals, device=self.device, dtype=torch.long))
+            self._s_mask1.copy_(self._s_base_mask)
+            self._s_mask1[:, :, :, w].fill_(0.0)
+
+        self._graph1.replay()
+        self._write_ptr += 1
+
+        argmax_all = torch.argmax(self._g_logits1, dim=-1).tolist()
+        for s, st in active_slots:
+            self._s_base_mask[s, :, :, w] = 0.0
+            self._slot_seq_len[s] += 1
+            tok = int(argmax_all[s])
+            st.commit_token(tok)
+            emit(st.request_id, tok)
+
+    def _run_graphK(
+        self,
+        decoding_states: List[RequestState],
+        drafts: Dict[str, List[int]],
+        emit: Callable[[str, int], None],
+    ) -> None:
+        w = self._write_ptr
+        self.counters.decode_forwards += 1
+        self.counters.spec_steps += 1
+
+        inp_rows = [[0] * self.Q for _ in range(self.B)]
+        pos_rows = [[0] * self.Q for _ in range(self.B)]
+        active_slots: List[Tuple[int, RequestState]] = []
+        for st in decoding_states:
+            s = self._req_to_slot[st.request_id]
+            active_slots.append((s, st))
+            L = self._slot_seq_len[s]
+            d = drafts[st.request_id]
+            inp_rows[s] = [st.committed_ids[-1]] + d + [0] * (self.K - len(d))
+            pos_rows[s] = [L + q for q in range(self.Q)]
+
+        with torch.no_grad():
+            self._s_inpK.copy_(torch.tensor(inp_rows, device=self.device, dtype=torch.long))
+            self._s_posK.copy_(torch.tensor(pos_rows, device=self.device, dtype=torch.long))
+            self._s_maskK.copy_(self._s_base_mask.expand(self.B, 1, self.Q, self.max_cache_len))
+            for q in range(self.Q):
+                self._s_maskK[:, :, q, w:w + q + 1].fill_(0.0)
+
+        self._graphK.replay()
+        self._write_ptr += self.Q
+
+        preds = torch.argmax(self._g_logitsK, dim=-1).tolist()  # [B][Q]
+        for s, st in active_slots:
+            d = drafts[st.request_id]
+            rem = st.output_tokens - st.tokens_emitted
+            n_comm = 0
+            all_matched = True
+            for j, d_tok in enumerate(d):
+                if n_comm >= rem:
+                    all_matched = False
+                    break
+                p_tok = int(preds[s][j])
+                st.commit_token(p_tok)
+                emit(st.request_id, p_tok)
+                n_comm += 1
+                self.counters.spec_tokens += 1
+                if p_tok != d_tok:
+                    all_matched = False
+                    break
+                self.counters.spec_accepted += 1
+
+            if all_matched and n_comm < rem:
+                bonus = int(preds[s][len(d)])
+                st.commit_token(bonus)
+                emit(st.request_id, bonus)
+                n_comm += 1
+                self.counters.spec_tokens += 1
+
+            # Keep ONLY [w : w + n_comm] unmasked; rejected draft columns remain MIN_FP16
+            self._s_base_mask[s, :, :, w:w + n_comm].fill_(0.0)
+            self._slot_seq_len[s] += n_comm
 
 
-# -----------------------------------------------------------------------------
-# Engine Counters
-# -----------------------------------------------------------------------------
-@dataclass
-class EngineCounters:
-    decode_forwards: int = 0
-    prefill_forwards: int = 0
-    prefill_chunks: int = 0
-    max_decode_batch: int = 0
-    prefix_cache_hits: int = 0
-    margin_fallbacks: int = 0
-    spec_tokens: int = 0
-    spec_accepted: int = 0
-
-
-# -----------------------------------------------------------------------------
-# Factory
-# -----------------------------------------------------------------------------
 def make_static_engine(context: Context, config: EngineConfig) -> SlotStaticGraphEngine:
     return SlotStaticGraphEngine(context, config)

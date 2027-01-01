@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import gc
+import inspect
 import json
 import time
 from dataclasses import dataclass, field
@@ -223,7 +225,7 @@ def run_practice(
     context: Context,
     burst_requests: list[Request],
     pressure_requests: list[Request],
-    engine_factory: Callable[[Context], Engine] | None = None,
+    engine_factory: Callable[..., Engine] | None = None,
     num_trials: int = 3,
     ablation_factory: Callable[[Context], Engine] | None = None,
 ) -> PracticeResults:
@@ -232,8 +234,18 @@ def run_practice(
         opt_factory: Callable[[Context], Engine] = lambda ctx: make_engine(ctx, "optimized")
         abl_factory: Callable[[Context], Engine] = ablation_factory or (lambda ctx: make_engine(ctx, "ablation"))
     else:
-        opt_factory = engine_factory
-        abl_factory = ablation_factory or engine_factory
+        sig_params = [
+            pr
+            for pr in inspect.signature(engine_factory).parameters.values()
+            if pr.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        takes_variant = len(sig_params) >= 2
+        if takes_variant:
+            opt_factory = lambda ctx: engine_factory(ctx, "optimized")
+            abl_factory = ablation_factory or (lambda ctx: engine_factory(ctx, "ablation"))
+        else:
+            opt_factory = engine_factory
+            abl_factory = ablation_factory or engine_factory
 
     try:
         import transformers
@@ -241,11 +253,8 @@ def run_practice(
     except Exception:
         transformers_version = "5.15.1"
 
-    gpu_name = (
-        torch.cuda.get_device_name(0)
-        if hasattr(torch.cuda, "is_available") and torch.cuda.is_available()
-        else "cpu"
-    )
+    has_cuda = hasattr(torch.cuda, "is_available") and torch.cuda.is_available()
+    gpu_name = torch.cuda.get_device_name(0) if has_cuda else "cpu"
 
     results = PracticeResults()
     results.environment = {
@@ -270,8 +279,14 @@ def run_practice(
             run_warmup(context, factory)
             variant_results = []
             for _ in range(num_trials):
+                gc.collect()
+                if has_cuda:
+                    torch.cuda.empty_cache()
                 trial_result = run_replay(context, wl_requests, is_pressure, factory)
                 variant_results.append(trial_result)
+                gc.collect()
+                if has_cuda:
+                    torch.cuda.empty_cache()
             results.workloads.setdefault(wl_name, {})[variant_name] = variant_results
 
     return results
@@ -329,6 +344,8 @@ def main() -> None:
     )
     device = "cuda" if hasattr(torch.cuda, "is_available") and torch.cuda.is_available() else "cpu"
     dtype = torch.float16 if device == "cuda" else torch.float32
+    if device == "cuda":
+        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = True
     model = AutoModelForCausalLM.from_pretrained(
         TARGET_MODEL,
         revision="8faed761d45a263340a0528343f099c05c9a4323",

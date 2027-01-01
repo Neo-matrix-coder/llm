@@ -138,28 +138,33 @@ def make_mock_context(model=None):
 
 
 def test_gqa_folded_sdpa_shape():
-    """Test GQA-folded SDPA reshapes correctly."""
-    B, H_kv, G, q_len, D = 2, 2, 2, 3, 64
-    query = torch.randn(B, H_kv, G, q_len, D)
+    """Test HF ALL_ATTENTION_FUNCTIONS compatible GQA-folded SDPA reshapes correctly."""
+    B, H_kv, G, q_len, D = 2, 2, 6, 3, 64
+    query = torch.randn(B, H_kv * G, q_len, D)
     key = torch.randn(B, H_kv, 10, D)
     value = torch.randn(B, H_kv, 10, D)
-    
-    out = _gqa_folded_sdpa(query, key, value)
-    assert out.shape == (B, H_kv, G, q_len, D)
+    mask = torch.zeros(B, 1, q_len, 10)
+    out, weights = _gqa_folded_sdpa(None, query, key, value, mask, scaling=D ** -0.5)
+    assert out.shape == (B, q_len, H_kv * G, D)
+    assert weights is None
 
 
 def test_gqa_folded_sdpa_causal_false():
-    """Test GQA-folded SDPA uses is_causal=False with explicit mask."""
-    B, H_kv, G, q_len, D = 1, 1, 2, 2, 32
-    query = torch.randn(B, H_kv, G, q_len, D)
+    """Test GQA-folded SDPA parity against repeat_kv SDPA with explicit additive mask."""
+    B, H_kv, G, q_len, D = 1, 2, 6, 2, 32
+    query = torch.randn(B, H_kv * G, q_len, D)
     key = torch.randn(B, H_kv, 4, D)
     value = torch.randn(B, H_kv, 4, D)
-    # Mask shape for folded query: (B, 1, G*q_len, k_len) = (1, 1, 4, 4)
-    mask = torch.ones(B, 1, G * q_len, 4, dtype=torch.bool)
-    mask[:, :, :, 2:] = False  # Mask out last 2 positions
-    
-    out = _gqa_folded_sdpa(query, key, value, attn_mask=mask)
-    assert out.shape == (B, H_kv, G, q_len, D)
+    mask = torch.zeros(B, 1, q_len, 4)
+    mask[:, :, :, 2:] = -1e9
+    out, _ = _gqa_folded_sdpa(None, query, key, value, mask, scaling=D ** -0.5)
+    k_rep = key.repeat_interleave(G, dim=1)
+    v_rep = value.repeat_interleave(G, dim=1)
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        query, k_rep, v_rep, attn_mask=mask, is_causal=False, scale=D ** -0.5
+    ).transpose(1, 2).contiguous()
+    assert out.shape == ref.shape
+    assert torch.allclose(out, ref, atol=1e-5)
 
 
 def test_static_engine_creation():
