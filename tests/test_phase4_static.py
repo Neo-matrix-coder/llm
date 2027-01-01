@@ -389,6 +389,35 @@ def test_max_8_commits_per_step():
     assert config.ngram_k + 1 == 8
 
 
+def test_fp32_accum_context_restores_flag():
+    """Test _fp32_accum_context sets allow_fp16_reduced_precision_reduction=False and restores it."""
+    from engine.static_graph import _fp32_accum_context, _preserve_fp32_accum
+
+    orig_is_avail = torch.cuda.is_available
+    orig_flag = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+    try:
+        torch.cuda.is_available = lambda: True
+        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = True
+
+        with _fp32_accum_context():
+            assert torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction is False
+        assert torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction is True
+
+        @_preserve_fp32_accum
+        def _fail_inside():
+            assert torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction is False
+            raise RuntimeError("boom")
+
+        try:
+            _fail_inside()
+        except RuntimeError:
+            pass
+        assert torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction is True
+    finally:
+        torch.cuda.is_available = orig_is_avail
+        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = orig_flag
+
+
 if __name__ == "__main__":
     test_gqa_folded_sdpa_shape()
     print("test_gqa_folded_sdpa_shape passed")

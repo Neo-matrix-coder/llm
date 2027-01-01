@@ -36,6 +36,7 @@ Thumbs.db
 public-inputs.json
 results/*.json
 !results/.gitkeep
+!results/practice.json
 
 # Logs
 *.log

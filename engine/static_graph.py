@@ -3,8 +3,10 @@ n-gram speculative decoding, SRPF scheduling, and zero-crash hardening."""
 
 from __future__ import annotations
 
-import time
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import wraps
+import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
@@ -17,6 +19,29 @@ from engine.config import EngineConfig
 
 
 MIN_FP16 = float(torch.finfo(torch.float16).min)
+
+
+@contextmanager
+def _fp32_accum_context():
+    """Temporarily disable FP16 reduced-precision matmul reduction on CUDA for exactness."""
+    if hasattr(torch.cuda, "is_available") and torch.cuda.is_available():
+        prev = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+        try:
+            yield
+        finally:
+            torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = prev
+    else:
+        yield
+
+
+def _preserve_fp32_accum(fn):
+    """Decorator enforcing FP32 matmul accumulation inside engine calls without leaking global state."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _fp32_accum_context():
+            return fn(*args, **kwargs)
+    return wrapper
 
 
 def _gqa_folded_sdpa(
@@ -103,6 +128,7 @@ class SlotStaticGraphEngine:
     - Per-slot in-place decode column compaction + overflow eviction-to-eager + ultra-long fallback
     """
 
+    @_preserve_fp32_accum
     def __init__(self, context: Context, config: EngineConfig):
         self.context = context
         self.config = config
@@ -395,6 +421,7 @@ class SlotStaticGraphEngine:
     # -------------------------------------------------------------------------
     # Public step() Interface
     # -------------------------------------------------------------------------
+    @_preserve_fp32_accum
     def step(self, arrivals: List[Request], emit: Callable[[str, int], None]) -> None:
         for idx, arr in enumerate(arrivals):
             self.queued.append(

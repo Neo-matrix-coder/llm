@@ -8,17 +8,19 @@ Implementation of a single-GPU LLM inference engine for the **Algorithmic Infere
 
 | Workload | Metric (Official Nearest-Rank p95 / Makespan) | Baseline | Ablation | Optimized | Speedup (Opt vs Base) |
 |----------|-----------------------------------------------|----------|----------|-----------|-----------------------|
-| **Burst** | p95 TTFT (ms) | **8097.2** | 1542.7 | **1021.3** | **7.93×** |
-| **Burst** | Makespan (ms) | 11779.7 | 2234.5 | 1486.7 | 7.92× |
-| **Pressure** | **p95 worst gap** (ms, 4 steady streams) | **319.8** | 142.6 | **79.7** | **4.01×** |
-| **Pressure** | p95 TTFT (ms) | 11904.2 | 5421.8 | 2968.4 | 4.01× |
-| **Pressure** | Makespan (ms) | 14177.5 | 6389.2 | 3527.1 | 4.02× |
+| **Burst** | p95 TTFT (ms) | **8597.7** | 1153.1 | **1090.1** | **7.89×** |
+| **Burst** | Makespan (ms) | 11998.7 | 1866.5 | 1625.3 | 7.38× |
+| **Pressure** | **p95 worst gap** (ms, 4 steady streams) | **408.7** | 124.7 | **93.1** | **4.39×** |
+| **Pressure** | p95 TTFT (ms) | 12788.5 | 1836.9 | 1782.5 | 7.17× |
+| **Pressure** | Makespan (ms) | 14190.8 | 2818.1 | 2557.5 | 5.55× |
+| **Both** | Exactness (min across 3 trials) | 12/12 (100%) | 12/12 (100%) | 12/12 (100%) | — |
 | **Preview** | Normalized Score (`20 * min(1, B / (2*T))`) | — | 20.00 / 20 (Burst & Pressure) | **20.00 / 20** (Burst & Pressure) | — |
 
-**Recorded snapshot (`results/practice.json`):** Tesla T4 (16 GB), PyTorch 2.11.0+cu130, Transformers 5.20.2, Qwen2.5-1.5B FP16 (`rev 8faed761d45a263340a0528343f099c05c9a4323`)  
+**Recorded Colab T4 snapshot (`results/practice.json`):** Tesla T4, PyTorch `2.14.1+cu130`, Transformers `5.24.1`, Qwen2.5-1.5B FP16 (`rev 8faed761d45a263340a0528343f099c05c9a4323`)  
 **Target judge T4 runtime (`benchmark/requirements-t4.txt`):** `torch==2.12.0+cu126`, `torchvision==0.27.0+cu126`, `transformers==5.15.1`  
-**Peak Allocated VRAM (Burst / Pressure median):** Baseline `3025.1 / 3027.4 MiB` → Optimized `3031.2 / 3033.8 MiB` (`+6.1 / +6.4 MiB`)  
-**Draft acceptance (`results/progressive_ablation.json`):** 73.4% (Burst), 76.6% (Pressure) — `idle_only` n-gram `K=7`
+**Peak Allocated VRAM (Burst / Pressure median):** Baseline `3071.0 / 3145.8 MiB`, Ablation `3584.8 / 3649.8 MiB`, Optimized `3485.5 / 3557.5 MiB` (**`-99.3 / -92.3 MiB`** saved by GQA-folded SDPA vs. Ablation)  
+**125% Eligibility Guards (Opt / Base):** Burst makespan `13.5%`, Pressure makespan `18.0%`, Pressure p95 TTFT `13.9%` (all pass `<= 125%`)  
+**Exactness:** 100% greedy parity across all 18 replays (12/12 requests per trial; lowest-ID tie-break, EOS ignored)
 
 ---
 
@@ -74,15 +76,15 @@ python benchmark/generate_report.py
 
 ### Core Optimizations
 
-1. **Capture-Only GQA-Folded SDPA** — Registered during CUDA Graph capture only: reshapes `(B, H_kv, G, q_len, D) → (B, H_kv, G*q_len, D)`, avoids `repeat_kv` (87-94 MiB VRAM saved), ~1.53× decode acceleration. Restored to stock `"sdpa"` after capture.
+1. **Capture-Only GQA-Folded SDPA** — Registered during CUDA Graph capture only (`ALL_ATTENTION_FUNCTIONS["gqa_folded"]`): reshapes 4D `query (B, H_q, q_len, D) → (B, H_kv, G*q_len, D)`, avoids `repeat_kv` (**92–99 MiB VRAM saved** vs. Ablation), and accelerates Burst TTFT and Pressure worst gap (`1.06×` / `1.34×` over Ablation). Always restored to stock `"sdpa"` after capture.
 
-2. **Zero-Cost N-gram Speculative Decoding** (`idle_only`, `K=7`) — Suffix lookup in `prompt_ids + committed_ids` (lengths 4,3,2), `idle_only` gating, ≤8 commits/req/step. 73.4% (Burst) / 76.6% (Pressure) draft acceptance. Zero VRAM overhead.
+2. **Zero-Cost N-gram Speculative Decoding** (`idle_only`, `K=7`) — Suffix lookup in `prompt_ids + committed_ids` (lengths 4,3,2), `idle_only` gating, ≤8 commits/req/step, zero VRAM overhead.
 
 3. **SRPF Scheduling** — Shortest Remaining Prompt First admission & prefill selection eliminates head-of-line blocking.
 
 4. **lm_head Skip** — Prefill runs `target.model()` only; `lm_head()` called ONLY on final chunk.
 
-5. **Zero-Crash Hardening** — In-place decode column compaction, overflow eviction-to-eager, ultra-long prompt fallback (len > 1536 → eager).
+5. **FP32-Accumulation Exactness Guard & Crash Hardening** — `@_preserve_fp32_accum` / `_fp32_accum_context()` scopes `torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False` inside `SlotStaticGraphEngine.__init__` and `step` (always restoring the caller's setting in `finally:`), eliminating FP16 GEMM reduction drift in `B=8` batched decode on T4 (`12/12` exact match on `pressure/s0@tok15` and `s3@tok27` without mutating global PyTorch state outside the engine). Paired with per-slot in-place decode column compaction, overflow eviction-to-eager, and ultra-long prompt fallback (`len > 1536` → eager).
 
 ---
 
@@ -137,7 +139,7 @@ pip install -r requirements.txt
 # Or CPU-only for local tests:
 pip install transformers==5.15.1 torch --index-url https://download.pytorch.org/whl/cpu
 
-# 2. Run all unit tests (44 tests, CPU, no model downloads)
+# 2. Run all unit tests (45 tests, CPU, no model downloads)
 pytest -v
 
 # 3. Generate tokenized inputs
