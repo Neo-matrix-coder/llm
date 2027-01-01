@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import statistics
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -307,149 +308,171 @@ def _page_frame(title: str, subtitle: str, page_num: int):
     return fig
 
 
-def create_page1(pdf: PdfPages, practice: dict[str, Any], metrics: dict[str, Any]) -> None:
-    """Section 1: Hypothesis."""
+def _render_blocks(
+    fig,
+    blocks: list[tuple[str, list[str]]],
+    y_top: float = 0.898,
+    fontsize: float = 9.0,
+    wrap_width: int = 96,
+    line_step: float = 0.0168,
+    section_gap: float = 0.012,
+) -> float:
+    """Render clean Title-case headings and wrapped body lines without overflow."""
+    y = y_top
+    for heading, lines in blocks:
+        if heading:
+            fig.text(
+                0.06,
+                y,
+                heading,
+                fontsize=fontsize + 0.8,
+                fontweight="bold",
+                color="#111827",
+                family="sans-serif",
+                verticalalignment="top",
+            )
+            y -= line_step * 1.25
+        for raw in lines:
+            if not raw:
+                y -= line_step * 0.5
+                continue
+            indent = ""
+            if raw.startswith("- "):
+                indent = "  "
+            elif len(raw) > 3 and raw[0].isdigit() and raw[1:3] == ". ":
+                indent = "   "
+            wrapped = textwrap.wrap(
+                raw,
+                width=wrap_width,
+                subsequent_indent=indent,
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+            for wline in wrapped:
+                fig.text(
+                    0.06,
+                    y,
+                    wline,
+                    fontsize=fontsize,
+                    color="#1F2937",
+                    family="sans-serif",
+                    verticalalignment="top",
+                )
+                y -= line_step
+        y -= section_gap
+    return y
+
+
+def create_page1(pdf: PdfPages, practice: dict[str, Any]) -> None:
+    """Section 1: Problem & Hypothesis."""
     fig = _page_frame(
-        "1. Hypothesis",
-        "Drafts on Two Clocks — Single-T4 LLM Serving Engine (Qwen2.5-1.5B FP16)",
+        "1. Problem & Hypothesis",
+        "Single-T4 Serving for Qwen2.5-1.5B (FP16)",
         1,
     )
-
-    b_wl = metrics["workloads"]["burst"]
-    p_wl = metrics["workloads"]["pressure"]
     env = practice.get("environment", {})
+    rev_short = str(env.get("target_revision", "8faed761d45a"))[:12]
 
-    b_speedup = b_wl["baseline"]["p95_ttft_median"] / b_wl["optimized"]["p95_ttft_median"]
-    p_speedup = p_wl["baseline"]["p95_worst_gap_median"] / p_wl["optimized"]["p95_worst_gap_median"]
+    blocks = [
+        (
+            "The two clocks",
+            [
+                "Serving Qwen2.5-1.5B (FP16) on one Tesla T4 (SM 7.5, 16 GB, 320 GB/s HBM) pulls scheduling in two directions while outputs must stay bit-for-bit identical to greedy baseline decoding:",
+                "- Burst (TTFT): Time from scheduled arrival to first committed token across a mixed-length arrival wave (nearest-rank p95).",
+                "- Pressure (worst inter-token gap): Longest stall between two consecutive tokens on four active steady streams when 768-token prompts arrive mid-generation (nearest-rank p95 of the four stream maxima).",
+            ],
+        ),
+        (
+            "Why the baseline is slow",
+            [
+                "Looking at BaselineEngine, four things dominate wall time on a T4:",
+                "- Single-token decode forwards are bottlenecked by Python and CUDA kernel launch overhead.",
+                "- Unbatched decode runs up to 8 active streams serially—8 separate forward passes per step.",
+                "- FIFO admission with 128-token prefill chunks lets 512/768-token prompts stall shorter requests behind them.",
+                "- Hugging Face's default repeat_kv expands Qwen2.5-1.5B's GQA cache by 6x (H_q=12, H_kv=2) on every step, wasting memory bandwidth, and lm_head runs on intermediate prefill chunks whose logits are thrown away.",
+            ],
+        ),
+        (
+            "What I expected to work",
+            [
+                "Decoupling prefill scheduling from static-shape CUDA Graph decode should help both clocks without breaking exactness:",
+                "- On Burst, sorting queued prompts shortest-first (SRPF), bumping idle prefill chunks to 512 tokens, skipping lm_head on non-final prefill chunks, batching decode in CUDA Graphs, and adding zero-overhead n-gram drafting should clear head-of-line blocking and free slots faster while keeping makespan well under the 125% guard.",
+                "- On Pressure, replaying captured decode graphs (q_len=1 and q_len=K+1=8) with a GQA-folded SDPA kernel cuts out repeat_kv traffic and Python launch overhead. Gating n-gram speculation to idle_only (disabled whenever any request is prefilling) prevents multi-token verification steps from stalling steady streams when heavy prompts arrive.",
+                "- Ablation check: Turning off only use_gqa_folded_sdpa (EngineConfig.ablation(), all other flags unchanged) should noticeably hurt both decode latency and peak VRAM because standard SDPA runs repeat_kv inside every graph replay.",
+            ],
+        ),
+        (
+            "Run setup & contract",
+            [
+                f"- Model: Qwen/Qwen2.5-1.5B FP16 (rev {rev_short})",
+                f"- Environment: {env.get('gpu', 'Tesla T4')}, PyTorch {env.get('torch', 'N/A')}, Transformers {env.get('transformers', 'N/A')}",
+                "- Rules: max_active=8, <=8 commits/req/step, exact output_tokens (EOS ignored), greedy argmax (lowest-ID tie-break), FP32-accum guard scoped to engine calls.",
+            ],
+        ),
+    ]
 
-    body = f"""TRADE-OFF OPTIMIZED
-Single-GPU serving of Qwen2.5-1.5B (FP16) on NVIDIA Tesla T4 (SM 7.5, 16 GB, 320 GB/s HBM)
-must balance two competing latency clocks under a strict greedy-exactness contract:
-  1. Burst Clock (TTFT): Time from scheduled arrival to first committed token across all
-     requests in a bursty multi-length arrival wave (nearest-rank p95).
-  2. Pressure Clock (Inter-Token Gap): Worst consecutive inter-token stall experienced by
-     four active steady streams when heavy 768-token prompts arrive mid-generation
-     (nearest-rank p95 over the 4 per-stream maxima).
+    _render_blocks(fig, blocks, y_top=0.898, fontsize=9.1, wrap_width=94, line_step=0.0172, section_gap=0.014)
+    pdf.savefig(fig, bbox_inches="tight", pad_inches=0.15)
+    plt.close(fig)
 
-CRITICAL-PATH DIAGNOSIS OF THE REFERENCE BASELINE
-The reference BaselineEngine uses FIFO admission, 128-token prefill chunks, unbatched
-single-request forwards, HuggingFace repeat_kv (6x KV head expansion for Qwen2.5-1.5B GQA:
-H_q=12, H_kv=2), and runs lm_head over every prefill chunk:
-  - Python/CUDA launch overhead dominates small decode steps (~1 token/forward).
-  - Unbatched decode serializes up to 8 active streams into 8 separate kernel launches.
-  - FIFO admission + 128-token chunks cause head-of-line blocking behind 512/768 prompts.
-  - repeat_kv materializes expanded KV tensors per step, amplifying memory traffic.
 
-HYPOTHESIS & WORKLOAD EXPECTATIONS
-We hypothesize that decoupling prefill scheduling from static-shape graph-captured decode
-will simultaneously improve both clocks without sacrificing greedy parity:
-  - Burst Workload Expectation: Combining Shortest-Remaining-Prompt-First (SRPF) ordering,
-    larger idle prefill chunks (512 tok), non-final prefill lm_head skipping, CUDA Graph
-    decode, and zero-cost n-gram lookup speculation will eliminate head-of-line blocking
-    and rapidly drain slots, substantially reducing Burst p95 TTFT (observed: {b_speedup:.2f}x)
-    while keeping makespan well below the 125% baseline eligibility guard.
-  - Streaming Pressure Expectation: Capturing CUDA Graphs (q_len=1 and q_len=K+1=8) with
-    a capture-only GQA-folded SDPA kernel avoids repeat_kv memory amplification and removes
-    Python dispatch overhead during decode. Keeping n-gram speculation gated as idle_only
-    (active only when no request is prefilling) prevents multi-token verification bursts
-    from stalling steady streams when 768-token prompts arrive, lowering Pressure p95
-    worst inter-token gap (observed: {p_speedup:.2f}x) and Pressure p95 TTFT.
+def create_page2(pdf: PdfPages) -> None:
+    """Section 2: Engine Design."""
+    fig = _page_frame(
+        "2. Engine Design",
+        "Step loop, KV cache lifetime, and exactness guard",
+        2,
+    )
 
-CONTROLLED ABLATION HYPOTHESIS
-Disabling only capture-only GQA-folded SDPA (EngineConfig.ablation(): use_gqa_folded_sdpa
-= False, all other flags identical) should measurably degrade latency and peak VRAM
-because standard SDPA executes repeat_kv inside every CUDA Graph replay.
+    blocks = [
+        (
+            "One step(arrivals, emit) call (engine/static_graph.py)",
+            [
+                "1. Queue intake & admission (_admit_requests): Wrap new arrivals in RequestState. When use_srpf=True, sort queued requests by (len(prompt_ids), arrival_ms) and admit up to max_active=8 into self.active as prefilling.",
+                "2. Decode before prefill (_decode_static_graph / _run_graph1 / _run_graphK): Gather active decoding requests; anything with prompt length > static_decode_start (1536) or without a static slot runs on the eager fallback (_decode_one). If use_ngram_spec_decode=True and drafting is allowed (no prefilling request under idle_only), _ngram_draft looks for the latest suffix match of length n in {4, 3, 2} in prompt_ids + committed_ids and drafts up to K=7 tokens (keeping K+1=8 within the step commit cap). With 0 drafts I replay _graph1 (q_len=1); otherwise I replay _graphK (q_len=8), check each drafted token against target argmax, commit matches in order, and stop at the first mismatch (emitting the exact target token). If write_ptr + needed > static_max_cache_len (2048), _compact_decode_columns() packs live decode columns above 1536 in-place and updates layer.cumulative_length in-place; anything that still won't fit evicts to an eager DynamicCache.",
+                "3. Chunked prefill (_prefill_one): Pick one prefilling request (shortest remaining prompt under SRPF). Use a 512-token chunk if nothing is decoding, otherwise 256 tokens. Non-final chunks call target.model() only (skip_prefill_lm_head=True); the final chunk runs lm_head on the last token, emits token 0, and copies KV into a free static slot.",
+                "4. Slot release (_free_slot): Finished requests release their slot and clear _s_base_mask[s]. Freed slots open up on the next step, matching the reference engine.",
+            ],
+        ),
+        (
+            "Cache ownership & attention hook",
+            [
+                "- Each SlotStaticGraphEngine owns its StaticCache (max_cache_len=2048, lazy-initialized at full batch size max_active=8 during warmup) and CUDA Graphs (_graph1, _graphK), so nothing leaks across make_engine() trials.",
+                "- _gqa_folded_sdpa is registered in ALL_ATTENTION_FUNCTIONS only inside _setup_cuda_graphs() and restored to stock \"sdpa\" in a finally: block before any prefill or eager call runs.",
+            ],
+        ),
+        (
+            "Keeping greedy outputs exact",
+            [
+                "- @_preserve_fp32_accum wraps __init__ and step() via _fp32_accum_context(), temporarily setting torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False and restoring the previous value in finally:. This prevents B=8 FP16 reduction drift without touching global PyTorch state outside the engine.",
+                "- Weights stay frozen FP16, argmax breaks ties by lowest token ID, and EOS is ignored.",
+            ],
+        ),
+        (
+            "Key files",
+            [],
+        ),
+    ]
 
-EVALUATION CONTRACT & ENVIRONMENT
-  Target:   Qwen/Qwen2.5-1.5B FP16 (rev {env.get('target_revision', '8faed761d45a')[:12]})
-  Runtime:  GPU={env.get('gpu', 'T4')}, PyTorch={env.get('torch', 'N/A')}, Transformers={env.get('transformers', 'N/A')}
-  Limits:   max_active=8, <=8 commits/req/step, exact output_tokens (EOS ignored),
-            greedy argmax (lowest-ID tie-break), FP32-accum guard scoped to engine calls."""
-
+    y = _render_blocks(fig, blocks, y_top=0.898, fontsize=8.85, wrap_width=97, line_step=0.0162, section_gap=0.010)
+    files_table = "\n".join([
+        "  submission.py            Judge entry point exporting make_engine(context, variant)",
+        "  engine/static_graph.py   SlotStaticGraphEngine, _gqa_folded_sdpa, _fp32_accum_context",
+        "  engine/config.py         EngineConfig dataclass (baseline / optimized / ablation)",
+        "  engine/driver.py         Warmup, Pressure trigger, replay loop, results/practice.json",
+        "  engine/engine.py         ModularEngine & variant router; engine/baseline.py reference",
+    ])
     fig.text(
         0.06,
-        0.895,
-        body,
-        fontsize=8.7,
+        y + 0.008,
+        files_table,
+        fontsize=8.2,
         family="monospace",
         verticalalignment="top",
         color="#1F2937",
         linespacing=1.35,
     )
-    pdf.savefig(fig)
-    plt.close(fig)
-
-
-def create_page2(pdf: PdfPages) -> None:
-    """Section 2: Design."""
-    fig = _page_frame(
-        "2. Design",
-        "SlotStaticGraphEngine Execution Step, Cache Ownership, and Exactness Preservation",
-        2,
-    )
-
-    body = """WALKTHROUGH OF ONE FULL step(arrivals, emit) CALL
-Implemented in SlotStaticGraphEngine.step() (engine/static_graph.py):
-  1. Queue Intake & SRPF Admission (_admit_requests):
-     - New arrivals are wrapped in RequestState and appended to self.queued.
-     - Under use_srpf=True, queued requests sort by (len(prompt_ids), arrival_ms).
-     - Up to max_active=8 requests move from self.queued to self.active as prefilling.
-  2. Decode-Before-Prefill Execution (_decode_static_graph / _run_graph1 / _run_graphK):
-     - Collect active requests in decoding phase. Prompts > static_decode_start (1536)
-       or unslotted requests fall back cleanly to unbatched eager _decode_one.
-     - If use_ngram_spec_decode=True and (ngram_mode=="always" or no request is
-       prefilling under "idle_only"), ngram_draft searches prompt_ids + committed_ids
-       for the most recent suffix match of length n in {4, 3, 2} and drafts up to K=7
-       tokens (enforcing K+1=8 <= hard commit limit per request per step).
-     - With 0 drafted tokens, replay captured _graph1 (q_len=1); otherwise replay _graphK
-       (q_len=8), verify each draft token against target logits, commit verified tokens,
-       and stop immediately on first mismatch (emitting the exact target argmax token).
-     - If _write_ptr + needed > static_max_cache_len (2048), _compact_decode_columns()
-       compacts active decode columns in-place above static_decode_start and syncs
-       layer.cumulative_length in-place; overflow requests evict to eager DynamicCache.
-  3. Chunked Prefill with lm_head Skip (_prefill_one):
-     - Select one prefilling request (minimum remaining prompt tokens under SRPF).
-     - Choose chunk size: prefill_chunk_idle (512) if 0 decoding streams, else
-       prefill_chunk_med/busy (256).
-     - Non-final chunks call target.model() only (skip_prefill_lm_head=True); the final
-       chunk runs lm_head on the final token, commits token 0, and installs KV into a slot.
-  4. Slot Release (_free_slot):
-     - Completed requests free their static slot and clear _s_base_mask[s].
-     - Freed slots become available on the NEXT step (matching reference semantics).
-
-CACHE OWNERSHIP & LIFETIME
-  - StaticCache (max_cache_len=2048, lazy-initialized at full max_active=8 during warmup)
-    and captured CUDA Graphs (_graph1, _graphK) are owned per SlotStaticGraphEngine
-    instance (make_engine() lifetime — zero cross-trial leakage).
-  - Capture-only GQA-Folded SDPA (_gqa_folded_sdpa) is registered in Transformers'
-    ALL_ATTENTION_FUNCTIONS only inside _setup_cuda_graphs() and always restored to stock
-    "sdpa" in a finally block before any prefill or eager step runs.
-
-HOW EXACT GREEDY OUTPUT IS PRESERVED
-  - @_preserve_fp32_accum wraps __init__ and step() via _fp32_accum_context(), setting
-    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False during
-    execution and restoring the caller's previous setting in finally: (eliminating FP16
-    reduction drift in B=8 batched decode without mutating global PyTorch state outside).
-  - Target weights remain frozen FP16; argmax uses lowest-ID tie-breaking; EOS is ignored.
-
-MAIN IMPLEMENTATION FILES
-  - submission.py            Judge entry point exporting make_engine(context, variant)
-  - engine/static_graph.py   SlotStaticGraphEngine, _gqa_folded_sdpa, _fp32_accum_context
-  - engine/config.py         EngineConfig dataclass (baseline / optimized / ablation)
-  - engine/driver.py         Warmup, Pressure trigger, replay loop, results/practice.json
-  - engine/engine.py         ModularEngine & variant router; engine/baseline.py reference"""
-
-    fig.text(
-        0.06,
-        0.895,
-        body,
-        fontsize=8.3,
-        family="monospace",
-        verticalalignment="top",
-        color="#1F2937",
-        linespacing=1.30,
-    )
-    pdf.savefig(fig)
+    pdf.savefig(fig, bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
 
 
@@ -462,7 +485,7 @@ def create_page3(
     """Section 3: Measurements."""
     fig = _page_frame(
         "3. Measurements",
-        "Official Nearest-Rank p95 Metrics Computed Directly from results/practice.json",
+        "Nearest-rank p95 metrics from results/practice.json",
         3,
     )
 
@@ -488,7 +511,7 @@ def create_page3(
             for s in ablation["stages"]
         ]
         table3 = (
-            "TABLE 3 — PROGRESSIVE ABLATION (results/progressive_ablation.json)\n"
+            "Table 3 — Progressive ablation (results/progressive_ablation.json)\n"
             f"  {'Stage':<{stage_width}} | Burst p95 TTFT  | Pressure p95 Gap\n"
             f"  {'-' * stage_width}-+-----------------+-----------------\n"
             + "\n".join(stages_lines)
@@ -500,16 +523,16 @@ def create_page3(
         b_spd_abl = b_wl["baseline"]["p95_ttft_median"] / b_wl["ablation"]["p95_ttft_median"]
         p_spd_base = p_wl["baseline"]["p95_worst_gap_median"] / p_wl["optimized"]["p95_worst_gap_median"]
         p_spd_abl = p_wl["baseline"]["p95_worst_gap_median"] / p_wl["ablation"]["p95_worst_gap_median"]
-        table3 = f"""TABLE 3 — CONTROLLED ABLATION COMPARISON (use_gqa_folded_sdpa: True vs False)
+        table3 = f"""Table 3 — GQA-folded SDPA ablation (use_gqa_folded_sdpa: True vs False)
   Variant                         | Burst p95 TTFT    | Pressure p95 Gap  | VRAM Delta (Opt-Abl)
   --------------------------------+-------------------+-------------------+---------------------
   Baseline (eager FIFO, 128-tok)  | {b_wl['baseline']['p95_ttft_median']:>7.1f} ms (1.00x) | {p_wl['baseline']['p95_worst_gap_median']:>6.1f} ms (1.00x) | —
   Ablation (gqa_folded=False)     | {b_wl['ablation']['p95_ttft_median']:>7.1f} ms ({b_spd_abl:.2f}x) | {p_wl['ablation']['p95_worst_gap_median']:>6.1f} ms ({p_spd_abl:.2f}x) | —
   Optimized (gqa_folded=True)     | {b_wl['optimized']['p95_ttft_median']:>7.1f} ms ({b_spd_base:.2f}x) | {p_wl['optimized']['p95_worst_gap_median']:>6.1f} ms ({p_spd_base:.2f}x) | {b_vram_delta:+.1f} / {p_vram_delta:+.1f} MiB"""
 
-    body = f"""OFFICIAL METRIC DEFINITIONS & RAW ARTIFACTS
+    body = f"""Metric definitions
   Source JSON:   results/practice.json (3 trials x 2 workloads x 3 variants = 18 replays)
-  Environment:   GPU={env.get('gpu', 'T4')}, torch={env.get('torch', 'N/A')}, transformers={env.get('transformers', 'N/A')}
+  Environment:   GPU={env.get('gpu', 'Tesla T4')}, torch={env.get('torch', 'N/A')}, transformers={env.get('transformers', 'N/A')}
                  target_revision={env.get('target_revision', 'N/A')}
   Nearest-rank:  sorted(vals)[ceil(0.95 * n) - 1]
   Burst p95:     nearest-rank p95 of (commit_ms[0] - scheduled_arrival_ms) across all 12 reqs
@@ -518,7 +541,7 @@ def create_page3(
   Makespan:      max(commit_ms[-1]) - min(scheduled_arrival_ms); Peak VRAM: max_memory_allocated()/2^20
   Norm. Score:   20 * min(1, B / (2 * max(0.001, T)))
 
-TABLE 1 — 3-TRIAL MEDIANS, EXACTNESS & OFFICIAL NORMALIZED SCORE PREVIEW
+Table 1 — 3-trial medians and exactness
 +----------+-----------+---------------+-----------+-----------+------------+-------------+
 | Workload | Variant   | Exact Min     | p95 TTFT  | p95 Gap   | Makespan   | Peak VRAM   |
 |          |           | Fraction      | (ms)      | (ms)      | (ms)       | (MiB)       |
@@ -537,7 +560,7 @@ TABLE 1 — 3-TRIAL MEDIANS, EXACTNESS & OFFICIAL NORMALIZED SCORE PREVIEW
   125% Eligibility Guards (Opt/Base — all PASS <= 125%):
     Burst makespan={guards['burst_makespan_ratio']*100:.1f}%, Pressure makespan={guards['pressure_makespan_ratio']*100:.1f}%, Pressure p95 TTFT={guards['pressure_ttft_ratio']*100:.1f}%
 
-TABLE 2 — PER-TRIAL VALUES & COEFFICIENT OF VARIATION (CV%)
+Table 2 — Per-trial spread (CV%)
   Burst p95 TTFT (ms):
     Baseline:  [{fmt_trials(b_wl['baseline']['trials'], 'p95_ttft_ms')}]  med={b_wl['baseline']['p95_ttft_median']:.1f}  CV={b_wl['baseline']['p95_ttft_cv']:.2f}%
     Ablation:  [{fmt_trials(b_wl['ablation']['trials'], 'p95_ttft_ms')}]  med={b_wl['ablation']['p95_ttft_median']:.1f}  CV={b_wl['ablation']['p95_ttft_cv']:.2f}%
@@ -559,7 +582,7 @@ TABLE 2 — PER-TRIAL VALUES & COEFFICIENT OF VARIATION (CV%)
         color="#1F2937",
         linespacing=1.27,
     )
-    pdf.savefig(fig)
+    pdf.savefig(fig, bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
 
 
@@ -568,23 +591,23 @@ def create_page4(
     ablation: dict[str, Any] | None,
     metrics: dict[str, Any],
 ) -> None:
-    """Section 4: Analysis."""
+    """Section 4: Analysis & Limits."""
     fig = _page_frame(
-        "4. Analysis",
-        "Mechanism-to-Measurement Attribution, Ablation Impact, and Observed Limits",
+        "4. Analysis & Limits",
+        "What drove the speedup, ablation effect, and what broke on T4",
         4,
     )
 
     b_wl = metrics["workloads"]["burst"]
     p_wl = metrics["workloads"]["pressure"]
 
-    gs = fig.add_gridspec(2, 2, left=0.08, right=0.91, top=0.89, bottom=0.47, wspace=0.34, hspace=0.36)
+    gs = fig.add_gridspec(2, 2, left=0.12, right=0.88, top=0.89, bottom=0.47, wspace=0.38, hspace=0.44)
 
     variants = ["Baseline", "Ablation", "Optimized"]
     var_keys = ["baseline", "ablation", "optimized"]
     w = 0.35
 
-    # Plot 1: Speedups vs Baseline (or progressive ablation if compatible)
+    # Plot 1: Speedup vs. Baseline (3-Trial Med)
     ax1 = fig.add_subplot(gs[0, 0])
     if ablation is not None:
         stages = ablation["stages"]
@@ -595,6 +618,8 @@ def create_page4(
         ax1.set_xticks(x)
         ax1.set_xticklabels(stage_labels, fontsize=8)
         ax1.set_title("Progressive Ablation Speedups", fontsize=9.5, fontweight="bold")
+        max_sp = max([s["burst_speedup"] for s in stages] + [s["pressure_speedup"] for s in stages])
+        ax1.set_ylim(0, max(10.0, max_sp * 1.25))
     else:
         metric_labels = ["Burst\nTTFT", "Burst\nMksp", "Press\nGap", "Press\nTTFT"]
         abl_sp = [
@@ -615,8 +640,9 @@ def create_page4(
         ax1.set_xticks(x)
         ax1.set_xticklabels(metric_labels, fontsize=7.5)
         ax1.set_title("Speedup vs. Baseline (3-Trial Med)", fontsize=9.5, fontweight="bold")
+        ax1.set_ylim(0, max(10.0, max(abl_sp + opt_sp) * 1.25))
     ax1.set_ylabel("Speedup (x)", fontsize=8)
-    ax1.legend(fontsize=7)
+    ax1.legend(fontsize=7, loc="upper right")
     ax1.grid(True, alpha=0.3, axis="y")
 
     # Plot 2: Primary Latency Medians
@@ -662,54 +688,49 @@ def create_page4(
     ax4.legend(fontsize=7.5)
     ax4.grid(True, alpha=0.3, axis="y")
 
-    b_base_to_opt = b_wl["baseline"]["p95_ttft_median"] / b_wl["optimized"]["p95_ttft_median"]
-    p_base_to_opt = p_wl["baseline"]["p95_worst_gap_median"] / p_wl["optimized"]["p95_worst_gap_median"]
-    abl_vs_opt_burst = b_wl["ablation"]["p95_ttft_median"] / b_wl["optimized"]["p95_ttft_median"]
-    abl_vs_opt_press = p_wl["ablation"]["p95_worst_gap_median"] / p_wl["optimized"]["p95_worst_gap_median"]
-    vram_saved_b = b_wl["ablation"]["peak_vram_median"] - b_wl["optimized"]["peak_vram_median"]
-    vram_saved_p = p_wl["ablation"]["peak_vram_median"] - p_wl["optimized"]["peak_vram_median"]
-    vram_over_base = b_wl["optimized"]["peak_vram_median"] - b_wl["baseline"]["peak_vram_median"]
+    base_burst_ttft = b_wl["baseline"]["p95_ttft_median"]
+    abl_burst_ttft = b_wl["ablation"]["p95_ttft_median"]
+    opt_burst_ttft = b_wl["optimized"]["p95_ttft_median"]
+    base_press_gap = p_wl["baseline"]["p95_worst_gap_median"]
+    abl_press_gap = p_wl["ablation"]["p95_worst_gap_median"]
+    opt_press_gap = p_wl["optimized"]["p95_worst_gap_median"]
 
-    analysis_text = f"""MECHANISM-TO-MEASUREMENT LINKAGE (FROM results/practice.json)
-1. GQA-Folded SDPA (use_gqa_folded_sdpa): Toggling this single flag off in Ablation
-   increases Burst p95 TTFT from {b_wl['optimized']['p95_ttft_median']:.1f} to {b_wl['ablation']['p95_ttft_median']:.1f} ms ({abl_vs_opt_burst:.2f}x slower), Pressure p95 worst
-   gap from {p_wl['optimized']['p95_worst_gap_median']:.1f} to {p_wl['ablation']['p95_worst_gap_median']:.1f} ms ({abl_vs_opt_press:.2f}x slower), and Peak VRAM by {vram_saved_b:.1f} MiB (Burst) /
-   {vram_saved_p:.1f} MiB (Pressure) due to repeat_kv expansion inside CUDA Graph replay.
-2. Static Graph Decode + N-gram K=7 + SRPF + lm_head Skip: Together these reduce Burst
-   p95 TTFT by {b_base_to_opt:.2f}x ({b_wl['baseline']['p95_ttft_median']:.1f} -> {b_wl['optimized']['p95_ttft_median']:.1f} ms) and Pressure p95 worst gap by {p_base_to_opt:.2f}x
-   ({p_wl['baseline']['p95_worst_gap_median']:.1f} -> {p_wl['optimized']['p95_worst_gap_median']:.1f} ms), with +{vram_over_base:.1f} MiB Peak VRAM over Baseline for StaticCache + graphs.
+    burst_speedup = base_burst_ttft / opt_burst_ttft
+    press_speedup = base_press_gap / opt_press_gap
+    abl_over_opt_burst = abl_burst_ttft / opt_burst_ttft
+    abl_over_opt_gap = abl_press_gap / opt_press_gap
+    vram_delta_burst = b_wl["ablation"]["peak_vram_median"] - b_wl["optimized"]["peak_vram_median"]
+    vram_delta_press = p_wl["ablation"]["peak_vram_median"] - p_wl["optimized"]["peak_vram_median"]
+    vram_overhead = b_wl["optimized"]["peak_vram_median"] - b_wl["baseline"]["peak_vram_median"]
 
-OBSERVED LIMITS & FAILURE MODES (AND WHY GUARDS WERE ADDED)
-1. FP16 Reduced-Precision Matmul Drift in Batched Decode: On Colab T4, batched B=8 FP16
-   GEMM reduction changed boundary argmax ties (pressure/s0@tok15, s3@tok27). Scoping
-   allow_fp16_reduced_precision_reduction=False via @_preserve_fp32_accum restores 100%
-   greedy parity against baseline without leaking global PyTorch state.
-2. Decode Column Fragmentation & Static Cache Bounds: Advancing _write_ptr across mixed
-   completions fragments columns >= static_decode_start (1536); _compact_decode_columns(),
-   _evict_slot_to_eager(), and ultra-long fallback (>1536 -> eager) prevent overflow.
-3. idle_only Gating Trade-off: Disabling n-gram speculation while any request prefills
-   reduces graphK utilization under sustained arrivals, but prevents verify-burst stalls
-   on steady streams."""
+    blocks = [
+        (
+            "What the numbers show",
+            [
+                f"- GQA-folded SDPA (use_gqa_folded_sdpa): Turning this single flag off in Ablation slows Burst p95 TTFT from {opt_burst_ttft:.1f} to {abl_burst_ttft:.1f} ms ({abl_over_opt_burst:.2f}x), slows Pressure p95 worst gap from {opt_press_gap:.1f} to {abl_press_gap:.1f} ms ({abl_over_opt_gap:.2f}x), and adds {vram_delta_burst:.1f} MiB (Burst) / {vram_delta_press:.1f} MiB (Pressure) of peak VRAM from repeat_kv buffers inside the captured graphs.",
+                f"- Full stack: Static graph decode, K=7 n-gram drafting, SRPF, and prefill lm_head skipping cut Burst p95 TTFT by {burst_speedup:.2f}x ({base_burst_ttft:.1f} -> {opt_burst_ttft:.1f} ms) and Pressure p95 worst gap by {press_speedup:.2f}x ({base_press_gap:.1f} -> {opt_press_gap:.1f} ms), at a cost of +{vram_overhead:.1f} MiB peak VRAM over Baseline for StaticCache and captured graphs.",
+            ],
+        ),
+        (
+            "What broke on the T4 (and the guards I added)",
+            [
+                "- FP16 matmul reduction drift in B=8 decode: On Colab T4, PyTorch defaults to allow_fp16_reduced_precision_reduction=True. In batched B=8 decode, that flipped near-tie argmax tokens (pressure/s0@tok15 and s3@tok27). Scoping FP32 accumulation (False) inside @_preserve_fp32_accum brought exactness back to 12/12 across all 18 replays without altering global state for the baseline.",
+                "- Static cache column fragmentation: As requests finish at different times, advancing write_ptr leaves holes past static_decode_start (1536). _compact_decode_columns(), _evict_slot_to_eager(), and the eager path for prompts > 1536 prevent cache overflow.",
+                "- idle_only gating trade-off: Pausing n-gram speculation while any prompt prefills leaves some _graphK throughput on the table during continuous arrivals, but it is what keeps steady-stream gaps low when 768-token prompts land.",
+            ],
+        ),
+    ]
 
-    fig.text(
-        0.06,
-        0.435,
-        analysis_text,
-        fontsize=8.05,
-        family="monospace",
-        verticalalignment="top",
-        color="#1F2937",
-        linespacing=1.27,
-    )
-    pdf.savefig(fig)
+    _render_blocks(fig, blocks, y_top=0.415, fontsize=8.55, wrap_width=100, line_step=0.0155, section_gap=0.010)
+    pdf.savefig(fig, bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
 
 
-def create_page5(pdf: PdfPages, practice: dict[str, Any], metrics: dict[str, Any]) -> None:
-    """Section 5: Contributions."""
+def create_page5(pdf: PdfPages, metrics: dict[str, Any]) -> None:
+    """Section 5: Contributions & Reproducibility."""
     fig = _page_frame(
-        "5. Contributions",
-        "Authorship, Reused Open-Source Components, and AI Tooling Disclosure",
+        "5. Contributions & Reproducibility",
+        "Solo work, libraries used, and reproduction steps",
         5,
     )
 
@@ -719,53 +740,43 @@ def create_page5(pdf: PdfPages, practice: dict[str, Any], metrics: dict[str, Any
     b_speed = b_wl["baseline"]["p95_ttft_median"] / b_wl["optimized"]["p95_ttft_median"]
     p_speed = p_wl["baseline"]["p95_worst_gap_median"] / p_wl["optimized"]["p95_worst_gap_median"]
 
-    body = f"""AUTHOR CONTRIBUTIONS
-  - Priyanshu Kannojia (Solo Author):
-    * Designed and implemented SlotStaticGraphEngine (engine/static_graph.py): CUDA Graph
-      capture for q_len=1 and q_len=K+1=8, capture-only GQA-folded SDPA, StaticCache
-      per-instance ownership, cumulative_length in-place sync, and decode compaction.
-    * Implemented zero-cost n-gram speculative decoding (K=7, idle_only gating, exact
-      verification), SRPF queue/prefill scheduling, and non-final prefill lm_head skip.
-    * Diagnosed and fixed B=8 FP16 GEMM reduction drift via @_preserve_fp32_accum /
-      _fp32_accum_context(), plus ultra-long prompt fallback and overflow eviction.
-    * Built practice replay driver (engine/driver.py), exactness verifier (engine/verify.py),
-      CPU test suite (tests/), and automated report generator (benchmark/generate_report.py).
+    blocks = [
+        (
+            "What I built (Priyanshu Kannojia, solo author)",
+            [
+                "- Built SlotStaticGraphEngine (engine/static_graph.py): q_len=1 and q_len=8 CUDA Graph capture, capture-only GQA-folded SDPA, per-instance StaticCache, in-place cumulative_length sync, and decode column compaction.",
+                "- Added zero-cost n-gram drafting (K=7, idle_only gating, exact target verification), SRPF scheduling, and non-final prefill lm_head skipping.",
+                "- Tracked down and fixed the T4 B=8 FP16 reduction mismatch (@_preserve_fp32_accum), plus eager fallbacks for ultra-long prompts and cache overflow.",
+                "- Wrote the replay driver (engine/driver.py), exactness checker (engine/verify.py), CPU test suite (tests/), and report script (benchmark/generate_report.py).",
+            ],
+        ),
+        (
+            "Open-source components reused",
+            [
+                "- PyTorch (CUDAGraph, scaled_dot_product_attention, CUDA matmul precision controls, max_memory_allocated).",
+                "- Hugging Face Transformers (Qwen2ForCausalLM, StaticCache, DynamicCache, AutoTokenizer, ALL_ATTENTION_FUNCTIONS).",
+                "- Matplotlib and Python stdlib (statistics, math, json, argparse) for metric calculation and plotting.",
+                "- Starter kit files (submission.py contract, public-workloads.json, adapter-canary.json, benchmark/prepare_inputs.py, benchmark/setup_t4.py, benchmark/requirements-t4.txt).",
+            ],
+        ),
+        (
+            "AI tools used",
+            [
+                "I used AI coding assistants for unit-test boilerplate, report plotting/layout scripts, and checking spec edge cases. The engine design, T4 profiling, CUDA Graph and FP16 exactness debugging, measurements, and technical write-up are my own.",
+            ],
+        ),
+        (
+            "Reproducing results/practice.json and report.pdf",
+            [
+                "- Run: python benchmark/prepare_inputs.py --out public-inputs.json && python -m engine.driver",
+                "- Plot: python benchmark/generate_report.py (reads results/practice.json and writes report.pdf).",
+                f"- Verified summary: Burst p95 TTFT {b_wl['baseline']['p95_ttft_median']:.1f} -> {b_wl['optimized']['p95_ttft_median']:.1f} ms ({b_speed:.2f}x, score {scores['burst_optimized']:.2f}/20); Pressure p95 worst gap {p_wl['baseline']['p95_worst_gap_median']:.1f} -> {p_wl['optimized']['p95_worst_gap_median']:.1f} ms ({p_speed:.2f}x, score {scores['pressure_optimized']:.2f}/20).",
+            ],
+        ),
+    ]
 
-REUSED OPEN-SOURCE COMPONENTS
-  - PyTorch: torch.cuda.CUDAGraph, torch.nn.functional.scaled_dot_product_attention, CUDA
-    matmul precision context, and peak memory tracking (max_memory_allocated).
-  - HuggingFace Transformers: Qwen2ForCausalLM, StaticCache, DynamicCache, AutoTokenizer,
-    and ALL_ATTENTION_FUNCTIONS runtime hook.
-  - Matplotlib & Python standard library (statistics, math, json, argparse) for report
-    generation and exact nearest-rank metric computation.
-  - Competition Starter Kit (Drafts on Two Clocks): submission.py protocol contract,
-    public-workloads.json, adapter-canary.json, benchmark/prepare_inputs.py,
-    benchmark/setup_t4.py, and benchmark/requirements-t4.txt.
-
-DISCLOSURE OF AI-ASSISTED TOOLING
-  - AI coding and debugging assistants were used during development for boilerplate
-    scaffolding, unit-test drafting, refactoring review, and specification compliance checks.
-  - All algorithmic architecture choices, performance measurements, correctness verification,
-    and technical writing/interpretation in this report were authored and verified directly
-    by Priyanshu Kannojia.
-
-REPRODUCIBILITY SUMMARY
-  Command:  python benchmark/prepare_inputs.py --out public-inputs.json && python -m engine.driver
-  Outputs:  results/practice.json -> python benchmark/generate_report.py -> report.pdf
-  Summary:  Burst p95 TTFT {b_wl['baseline']['p95_ttft_median']:.1f} -> {b_wl['optimized']['p95_ttft_median']:.1f} ms ({b_speed:.2f}x, score {scores['burst_optimized']:.2f}/20)
-            Pressure p95 worst gap {p_wl['baseline']['p95_worst_gap_median']:.1f} -> {p_wl['optimized']['p95_worst_gap_median']:.1f} ms ({p_speed:.2f}x, score {scores['pressure_optimized']:.2f}/20)"""
-
-    fig.text(
-        0.06,
-        0.895,
-        body,
-        fontsize=8.5,
-        family="monospace",
-        verticalalignment="top",
-        color="#1F2937",
-        linespacing=1.34,
-    )
-    pdf.savefig(fig)
+    _render_blocks(fig, blocks, y_top=0.898, fontsize=9.0, wrap_width=95, line_step=0.0170, section_gap=0.014)
+    pdf.savefig(fig, bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
 
 
@@ -776,11 +787,11 @@ def main() -> None:
     practice, ablation, metrics = load_and_compute()
 
     with PdfPages(output_path) as pdf:
-        create_page1(pdf, practice, metrics)
+        create_page1(pdf, practice)
         create_page2(pdf)
         create_page3(pdf, practice, ablation, metrics)
         create_page4(pdf, ablation, metrics)
-        create_page5(pdf, practice, metrics)
+        create_page5(pdf, metrics)
 
     b_wl = metrics["workloads"]["burst"]
     p_wl = metrics["workloads"]["pressure"]
